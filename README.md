@@ -4,7 +4,7 @@ Arkadaşlar için şifreli, doğrudan (P2P) sesli sohbet programı. Windows 10/1
 
 ## İndir ve kur
 
-1. [Releases](https://github.com/Muescs/SoundCarrier/releases/latest) sayfasından **SoundCarrier Kurulum.exe** dosyasını indir.
+1. [Releases](https://github.com/Muescs/SoundCarrier/releases/latest) sayfasından **SoundCarrier-Kurulum.exe** dosyasını indir.
 2. Çift tıkla. Program kurulur, masaüstüne ve Başlat menüsüne kısayol eklenir. Yönetici izni gerekmez.
 3. Açılınca kullanıcı adını yaz, **Yeni Sunucu Kur** ile oda aç ya da arkadaşının kodunu girip **Katıl**.
 
