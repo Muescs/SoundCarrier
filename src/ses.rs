@@ -11,6 +11,8 @@ use unsafe_libopus as opus;
 
 pub const ORNEK_HIZI: u32 = 48000;
 pub const KARE: usize = 960; // 20 ms
+/// Çıkış ses sınırlayıcısının eşiği (doğrusal genlik, f32 bitleri). 0: kapalı.
+pub static SINIR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// Sesli mesaj en fazla bu kadar saniye.
 pub const SESLI_AZAMI_SN: usize = 60;
 /// Sesli mesajın karıştırıcıdaki numarası.
@@ -151,14 +153,26 @@ fn akislari_ac(ortak: &Arc<Ortak>, giris_adi: &str, cikis_adi: &str, dur: &Arc<A
     let o2 = ortak.clone();
     let mut donus = Donusturucu::yeni(ORNEK_HIZI, cikis_hizi);
     let mut bekleyen: std::collections::VecDeque<f32> = Default::default();
+    // Ses sınırlayıcı: ani yüksek sesler (bağırma, cızırtı, efekt) eşiği aşamaz. Anında kısar, ~50 ms'de geri açar.
+    let mut kazanc = 1.0f32;
     let mut doldur = move |veri: &mut dyn FnMut(usize, f32), kare_sayisi: usize| {
         let ayar = o2.ayar.lock().clone();
         let yayinda = o2.yayinda.load(std::sync::atomic::Ordering::Relaxed);
         let mut yayin_ref: Vec<f32> = Vec::new();
         let mut k = o2.karistirici.lock();
         let mut calinan = o2.calinan.lock();
+        let esik = f32::from_bits(SINIR.load(Ordering::Relaxed));
         while bekleyen.len() < kare_sayisi {
-            let x = k.bir_ornek(&ayar);
+            let mut x = k.bir_ornek(&ayar);
+            if esik > 0.0 {
+                let a = x.abs() * kazanc;
+                if a > esik {
+                    kazanc = esik / x.abs();
+                } else {
+                    kazanc += (1.0 - kazanc) * 0.0004;
+                }
+                x = (x * kazanc).clamp(-esik, esik);
+            }
             if ayar.yanki {
                 calinan.push_back(x);
             }

@@ -529,7 +529,7 @@ fn calis(ortak: &Arc<Ortak>, rol: Rol, kod: &str, ad: &str, azami_kisi: usize, d
     let mut deneme = 0u32;
     loop {
         let mut baglandi = false;
-        let sonuc = baglan_ve_calis(ortak, rol, &anahtar, ad, azami_kisi, dur, &rx, benim_id, &mut hafiza, &mut baglandi);
+        let sonuc = baglan_ve_calis(ortak, rol, &anahtar, ad, azami_kisi, dur, &rx, benim_id, &mut hafiza, &mut baglandi, kopus.is_some());
         if baglandi {
             hic_baglanmadi = false;
             kopus = None;
@@ -582,6 +582,7 @@ fn baglan_ve_calis(
     benim_id: u64,
     hafiza: &mut IstemciHafiza,
     baglandi: &mut bool,
+    yeniden: bool,
 ) -> Result<(), Hata> {
     // Deneme: SC_YEREL_IP(_SUNUCU/_ISTEMCI) ile soket belirli bir ağ bağdaştırıcısına bağlanır.
     let rol_ip = std::env::var(if rol == Rol::Sunucu { "SC_YEREL_IP_SUNUCU" } else { "SC_YEREL_IP_ISTEMCI" });
@@ -631,63 +632,127 @@ fn baglan_ve_calis(
             let t = olay_tx.clone();
             let adaylar2 = aday_yazi.clone();
             let o3 = ortak.clone();
+            // Oda açılınca bir kez duyuru: katılanlar adresimi buradan okur, her katılan için ayrı cevap gerekmez.
+            let duyuruldu = Arc::new(AtomicBool::new(false));
+            let a4 = anahtar.clone();
+            let adaylar3 = aday_yazi.clone();
+            let cevaplanan: Arc<parking_lot::Mutex<HashSet<u64>>> = Default::default();
             sinyal::surekli_dinle(
                 anahtar.clone(),
                 pano_dur.clone(),
-                move || o2.durum.lock().yaz("Oda panoda açık, katılanlar bekleniyor."),
+                move || {
+                    o2.durum.lock().yaz("Oda panoda açık, katılanlar bekleniyor.");
+                    if !duyuruldu.swap(true, Ordering::Relaxed) {
+                        let d = Davet { t: "acildi".into(), id: rand::random(), aday: adaylar3.clone(), duyuru_gordum: false };
+                        let a5 = a4.clone();
+                        let o4 = o2.clone();
+                        std::thread::spawn(move || {
+                            if let Err(e) = sinyal::gonder(&a5, &d) {
+                                o4.durum.lock().yaz(e);
+                            }
+                        });
+                    }
+                },
                 move |d: Davet| {
                     if d.t != "katil" {
                         return;
                     }
                     let _ = t.send(Olay::Delik(adaylari_coz(&d.aday)));
-                    let cevap = Davet { t: "ev".into(), id: d.id, aday: adaylar2.clone() };
-                    let a3 = a2.clone();
-                    std::thread::spawn(move || {
-                        let _ = sinyal::gonder(&a3, &cevap);
-                    });
+                    // Duyuruyu görmediyse (eski sürüm ya da duyuru yok) bir kez cevap ver.
+                    if !d.duyuru_gordum && cevaplanan.lock().insert(d.id) {
+                        let cevap = Davet { t: "ev".into(), id: d.id, aday: adaylar2.clone(), duyuru_gordum: false };
+                        let a3 = a2.clone();
+                        std::thread::spawn(move || {
+                            let _ = sinyal::gonder(&a3, &cevap);
+                        });
+                    }
                 },
                 move |e| o3.durum.lock().yaz(format!("Pano bağlantısı koptu, yeniden deneniyor ({e})")),
             );
         }
         Rol::Istemci => {
-            let a2 = anahtar.clone();
+            // 1) Panodaki son kurucu duyurusunu oku (gönderim harcamaz).
+            let eski = sinyal::eski_mesajlar(anahtar);
+            let duyuru = eski.iter().rev().find(|d| d.t == "acildi").cloned();
+            let denenen = *ortak.son_duyuru.lock();
+            // Yeniden bağlanırken aynı (eski) duyuruyu tekrar denemeyiz: kurucunun yenisini bekleriz.
+            let kullan = duyuru.filter(|d| !yeniden || Some(d.id) != denenen);
             let t = olay_tx.clone();
-            let t2 = olay_tx.clone();
             let adaylar2 = aday_yazi.clone();
             let bulundu = Arc::new(AtomicBool::new(false));
             let b2 = bulundu.clone();
             let pd = pano_dur.clone();
             let o3 = ortak.clone();
-            // Her bağlanma denemesi ayrı davet kimliği kullanır (eski cevaplar karışmasın).
+            let o5 = ortak.clone();
+            let (tetik_tx, tetik_rx) = channel::<u64>();
             let davet_id: u64 = rand::thread_rng().gen();
+            if let Some(d) = &kullan {
+                *ortak.son_duyuru.lock() = Some(d.id);
+                let _ = olay_tx.send(Olay::SunucuAdaylari(adaylari_coz(&d.aday)));
+            }
+            let a2 = anahtar.clone();
+            let t2 = olay_tx.clone();
+            let gordu = kullan.is_some();
+            let bekle_yeni = yeniden && !gordu;
+            let o6 = ortak.clone();
+            // 2) Katılma gönderimleri: en fazla 2 (duyuru varsa çoğu zaman 1).
+            let baglandi_mi = move |o: &Ortak| matches!(o.durum.lock().asama, Asama::Odada);
+            std::thread::spawn(move || {
+                let iptal = |b: &AtomicBool, p: &AtomicBool| b.load(Ordering::Relaxed) || p.load(Ordering::Relaxed);
+                let bekle = |sn: u64| -> bool {
+                    for _ in 0..sn * 10 {
+                        if iptal(&b2, &pd) || baglandi_mi(&o6) {
+                            return true;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    false
+                };
+                let mut gordu = gordu;
+                if bekle_yeni {
+                    // Kurucu düşmüş: yeni duyurusunu dinle (gönderim yok); 5 dakikada bir yedek deneme.
+                    let mut geldi = false;
+                    for _ in 0..3000 {
+                        if iptal(&b2, &pd) {
+                            return;
+                        }
+                        if tetik_rx.try_recv().is_ok() {
+                            geldi = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    gordu = geldi;
+                }
+                let gonder = |gordum: bool| -> bool {
+                    let d = Davet { t: "katil".into(), id: davet_id, aday: adaylar2.clone(), duyuru_gordum: gordum };
+                    if let Err(e) = sinyal::gonder(&a2, &d) {
+                        let _ = t2.send(Olay::Hata(e));
+                        return false;
+                    }
+                    true
+                };
+                if !gonder(gordu) || bekle(8) {
+                    return;
+                }
+                // Cevap / bağlantı yok: bir kez daha, bu sefer kurucudan cevap isteyerek.
+                if !gonder(false) || bekle(10) {
+                    return;
+                }
+                let _ = t2.send(Olay::Hata("Oda bulunamadı. Kod doğru mu, sunucu açık mı?".into()));
+            });
             sinyal::surekli_dinle(
                 anahtar.clone(),
                 pano_dur.clone(),
-                move || {
-                    let a3 = a2.clone();
-                    let d = Davet { t: "katil".into(), id: davet_id, aday: adaylar2.clone() };
-                    let b3 = b2.clone();
-                    let pd2 = pd.clone();
-                    let t3 = t2.clone();
-                    std::thread::spawn(move || {
-                        for _ in 0..4 {
-                            if b3.load(Ordering::Relaxed) || pd2.load(Ordering::Relaxed) {
-                                return;
-                            }
-                            if let Err(e) = sinyal::gonder(&a3, &d) {
-                                let _ = t3.send(Olay::Hata(e));
-                                return;
-                            }
-                            std::thread::sleep(Duration::from_secs(5));
-                        }
-                        if !b3.load(Ordering::Relaxed) && !pd2.load(Ordering::Relaxed) {
-                            let _ = t3.send(Olay::Hata("Oda bulunamadı. Kod doğru mu, sunucu açık mı?".into()));
-                        }
-                    });
-                },
+                || {},
                 move |d: Davet| {
                     if d.t == "ev" && d.id == davet_id && !bulundu.swap(true, Ordering::Relaxed) {
                         let _ = t.send(Olay::SunucuAdaylari(adaylari_coz(&d.aday)));
+                    } else if d.t == "acildi" && Some(d.id) != *o5.son_duyuru.lock() {
+                        // Kurucu odayı (yeniden) açtı.
+                        *o5.son_duyuru.lock() = Some(d.id);
+                        let _ = t.send(Olay::SunucuAdaylari(adaylari_coz(&d.aday)));
+                        let _ = tetik_tx.send(d.id);
                     }
                 },
                 move |e| o3.durum.lock().yaz(format!("Pano: {e}")),
@@ -2119,16 +2184,22 @@ mod test {
     fn canli_kurucu_dusup_geri_gelir() {
         let (h, s, kod) = oda("Kurucu");
         let (c, _i) = katil(&kod, "Bekleyen");
+        let g0 = crate::sinyal::SUREC_GONDERIM.load(Ordering::Relaxed);
+        println!("oda kurma + katılma: {g0} gönderim");
         h.sessiz_kapat.store(true, Ordering::Relaxed);
         drop(s); // kurucu "kapattım" demeden düştü
         assert!(bekle(15, || matches!(&c.durum.lock().asama, Asama::Baglaniyor(_) | Asama::Hata(_))), "kopuş görülmedi");
         println!("katılan durumu: {:?}", c.durum.lock().asama);
         std::thread::sleep(Duration::from_secs(20));
+        let g1 = crate::sinyal::SUREC_GONDERIM.load(Ordering::Relaxed);
+        println!("kurucu yokken 20 sn bekleme: {} gönderim", g1 - g0);
+        assert!(g1 - g0 <= 1, "beklerken gönderim harcanıyor");
         let h2 = Arc::new(Ortak::yeni(ayar()));
         let _s2 = baslat(h2.clone(), Rol::Sunucu, kod.clone(), "Kurucu".into(), 16);
         let t = Instant::now();
         assert!(bekle(90, || c.durum.lock().asama == Asama::Odada && h2.durum.lock().uyeler.len() == 2), "geri bağlanmadı: {}", ozet(&c));
         println!("kurucu geri gelince {:?} içinde yeniden bağlandı", t.elapsed());
+        println!("geri gelme: {} gönderim", crate::sinyal::SUREC_GONDERIM.load(Ordering::Relaxed) - g1);
         drop(h);
     }
 

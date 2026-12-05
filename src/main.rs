@@ -134,6 +134,11 @@ struct Uygulama {
     ark_uretilen: Option<String>,
     ark_hata: Option<String>,
     ark_silinecek: Option<(String, String)>,
+    /// Açık özel mesaj penceresi (arkadaş kodu).
+    dm_acik: Option<String>,
+    dm_giris: String,
+    dm_hata: Option<String>,
+    pp_zaman: Instant,
     /// Aramayı açınca: eski odadan çıkıp biraz sonra bu koda katıl.
     bekleyen_katil: Option<(String, Instant)>,
     /// "Son odamı yeniden aç": bir sonraki Sunucu Kur bu kodu kullanır.
@@ -156,6 +161,11 @@ struct Uygulama {
     katilim_kayitli: bool,
     herkesten_sil_onay: bool,
     kapat_onay: bool,
+    /// Tuş atama bekleniyor: 0 = mikrofon, 1 = sağırlaştır (atama başladığında basılı tuşlar bırakılana kadar beklenir).
+    tus_atama: Option<(u8, bool)>,
+    /// Sohbete eklenmiş, gönderilmeyi bekleyen dosyalar ve sesli mesaj.
+    ekler: Vec<std::path::PathBuf>,
+    bekleyen_sesli: Option<(Vec<u8>, u32)>,
     /// İndirilenler penceresi
     ind_acik: bool,
     ind_sekme: u8,
@@ -206,6 +216,12 @@ impl Uygulama {
         let _ = tepsi::CTX.set(cc.egui_ctx.clone());
         tepsi::olustur(ortak.clone());
         let ark = arkadas::Yonetici::yeni(ortak.clone(), ayar.ad.clone());
+        tepsi::kisayollari_dinle(ortak.clone());
+        // ntfy gönderim hakkını arada bir sunucudan oku (okumak gönderim saymaz).
+        std::thread::spawn(|| loop {
+            sinyal::kota_sorgula();
+            std::thread::sleep(Duration::from_secs(90));
+        });
         let motor = Some(ses::SesMotoru::baslat(ortak.clone(), ayar.mikrofon.clone(), ayar.kulaklik.clone()));
         let mut u = Uygulama {
             ortak,
@@ -237,6 +253,10 @@ impl Uygulama {
             ark_uretilen: None,
             ark_hata: None,
             ark_silinecek: None,
+            dm_acik: None,
+            dm_giris: String::new(),
+            dm_hata: None,
+            pp_zaman: Instant::now(),
             bekleyen_katil: None,
             yayin: None,
             yayin_secim_acik: false,
@@ -253,6 +273,9 @@ impl Uygulama {
             katilim_kayitli: false,
             herkesten_sil_onay: false,
             kapat_onay: false,
+            tus_atama: None,
+            ekler: Vec::new(),
+            bekleyen_sesli: None,
             ind_acik: false,
             ind_sekme: 0,
             ind_secili: None,
@@ -269,6 +292,15 @@ impl Uygulama {
             }
         } else {
             *u.ortak.avatar.lock() = (u.ayar.avatar, None);
+        }
+        // Arkadaşların hatırlanan avatarları
+        let pp: Vec<u32> = u.ark.durum.lock().kayit.pp.values().copied().filter(|d| avatar::ozel_mi(*d)).collect();
+        for d in pp {
+            if let Ok(b) = std::fs::read(pp_dosyasi(d)) {
+                if avatar::ozet(&b) == d {
+                    u.ortak.durum.lock().avatarlar.entry(d).or_insert_with(|| Arc::new(b));
+                }
+            }
         }
         // Geliştirme denemesi: SC_TEST=sunucu|istemci, SC_KOD, SC_AD
         if let Ok(t) = std::env::var("SC_TEST") {
@@ -299,6 +331,9 @@ impl Uygulama {
         drop(c);
         self.ortak.efektler.store(self.ayar.efektler, Ordering::Relaxed);
         ses::BIT_HIZI.store(self.ayar.bit_hizi as i32 * 1000, Ordering::Relaxed);
+        ses::SINIR.store(self.ayar.ses_siniri.map(|db| 10f32.powf(db / 20.0)).unwrap_or(0.0).to_bits(), Ordering::Relaxed);
+        tepsi::KISAYOL_SUS.store(if self.tus_atama.is_some() { 0 } else { self.ayar.sus_kisayol }, Ordering::Relaxed);
+        tepsi::KISAYOL_SAGIR.store(if self.tus_atama.is_some() { 0 } else { self.ayar.sagir_kisayol }, Ordering::Relaxed);
     }
 
     fn baslat(&mut self, rol: Rol) {
@@ -520,6 +555,20 @@ impl Uygulama {
                     let d = self.ark.durum.lock();
                     d.istekler.len() + d.kayit.cevapsiz.len()
                 };
+                let k = sinyal::KOTA.lock().clone();
+                let renk = if k.kalan < 50 { KIRMIZI } else if k.kalan < 120 { SARI } else { soluk() };
+                ui.label(RichText::new(format!("📨 {}/{}", k.kullanilan, k.sinir)).size(12.5).color(renk)).on_hover_text(format!(
+                    "Zil kutusu (ntfy.sh) gönderimleri: bugün {} kullanıldı, {} kaldı{}.
+ntfy.sh IP adresi başına günde {} gönderime izin veriyor; aynı internetteki başka kişiler ya da ntfy kullanan başka programlar da bu haktan yer.
+Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet gönderim harcamaz; yalnızca oda açma, katılma, arama ve doğrudan mesaj harcar.{}",
+                    k.kullanilan,
+                    k.kalan,
+                    if k.bilinen { "" } else { " (tahmini)" },
+                    k.sinir,
+                    k.benim,
+                    if k.kalan < 50 { "
+⚠ 50'nin altında: doğrudan mesajlaşma kapalı, yalnızca arama ve katılma çalışır." } else { "" }
+                ));
                 let ark_yazi = if rozet > 0 { format!("👥 Arkadaşlar ({rozet})") } else { "👥 Arkadaşlar".to_string() };
                 if ui.add(egui::Button::new(RichText::new(ark_yazi).size(14.0).color(if rozet > 0 { KIRMIZI } else { yazi() })).corner_radius(8.0)).clicked() {
                     self.ark_acik = !self.ark_acik;
@@ -625,6 +674,7 @@ impl Uygulama {
             });
         });
         ui.add_space(4.0);
+        self.arkadas_karti(ui);
         self.sunucu_listesi(ui);
         self.ses_karti(ui);
         ui.horizontal(|ui| {
@@ -1106,7 +1156,7 @@ impl Uygulama {
                                 if konusuyor {
                                     ui.painter().circle_stroke(r.center(), 11.0, Stroke::new(2.0f32, YESIL));
                                 }
-                                self.avatar_ciz(ui, r.center(), 9.0, &u.ad, u.avatar, false);
+                                self.avatar_ciz(ui, r.center(), 9.0, &u.ad, u.avatar, konusuyor);
                                 let mut t = RichText::new(kisalt(&u.ad, 13)).size(13.0);
                                 if ben {
                                     t = t.strong();
@@ -1233,10 +1283,12 @@ impl Uygulama {
             .with_inner_size([w, h]);
         let kanal_adi = KANALLAR[benim_kanal as usize];
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("kenar_listesi"), kurulum, |ctx, _| {
-            egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::TRANSPARENT)).show(ctx, |ui| {
-                egui::Frame::new().fill(Color32::from_black_alpha(165)).corner_radius(10.0).inner_margin(6.0).show(ui, |ui| {
+            // Tam siyah = görünmez (Windows renk anahtarı); yazıların zemini koyu gri.
+            tepsi::saydam_yap("SoundCarrier · kenar");
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ctx, |ui| {
+                egui::Frame::new().fill(Color32::BLACK).inner_margin(6.0).show(ui, |ui| {
                     ui.set_width(w - 12.0);
-                    ui.label(RichText::new(format!("🔊 {kanal_adi}")).size(12.0).strong().color(Color32::from_gray(200)));
+                    ui.label(RichText::new(format!(" 🔊 {kanal_adi} ")).size(12.0).strong().background_color(Color32::from_rgb(24, 25, 30)).color(Color32::from_gray(210)));
                     for u in &kisiler {
                         let konusuyor = if u.no == benim_no { ben_konusuyor } else { konusma.get(&u.no).is_some_and(|t| t.elapsed() < Duration::from_millis(300)) };
                         ui.horizontal(|ui| {
@@ -1244,8 +1296,8 @@ impl Uygulama {
                             if konusuyor {
                                 ui.painter().circle_stroke(r.center(), 11.5, Stroke::new(2.5f32, YESIL));
                             }
-                            self.avatar_ciz(ui, r.center(), 10.0, &u.ad, u.avatar, false);
-                            ui.label(RichText::new(kisalt(&u.ad, 16)).size(14.0).strong().color(if konusuyor { Color32::WHITE } else { Color32::from_gray(190) }));
+                            self.avatar_ciz(ui, r.center(), 10.0, &u.ad, u.avatar, konusuyor);
+                            ui.label(RichText::new(kisalt(&u.ad, 16)).size(14.0).strong().background_color(Color32::from_rgb(24, 25, 30)).color(if konusuyor { Color32::WHITE } else { Color32::from_gray(190) }));
                             if u.susturuldu || u.sus || u.sagir {
                                 ui.label(RichText::new(if u.sagir { "🎧" } else { "🎤" }).size(11.0).color(KIRMIZI));
                             }
@@ -1496,6 +1548,156 @@ impl Uygulama {
         }
     }
 
+    /// Ana ekrandaki arkadaş listesi: avatar, ara, mesaj.
+    fn arkadas_karti(&mut self, ui: &mut egui::Ui) {
+        let (arkadaslar, pp, okunmamis, son_duyma, istek) = {
+            let d = self.ark.durum.lock();
+            (d.kayit.arkadaslar.clone(), d.kayit.pp.clone(), d.kayit.okunmamis.clone(), d.kayit.son_duyma.clone(), d.istekler.len())
+        };
+        kart(ui, panel(), |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("👥  Arkadaşlar").size(17.0).strong());
+                if istek > 0 {
+                    ui.label(RichText::new(format!("➕ {istek} yeni istek")).color(sari_kutu().1).strong());
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_sized([150.0, 28.0], egui::Button::new("➕ Arkadaş ekle").fill(kart2())).clicked() {
+                        self.ark_acik = true;
+                    }
+                });
+            });
+            if arkadaslar.is_empty() {
+                ui.label(RichText::new("Henüz arkadaşın yok. \"➕ Arkadaş ekle\" ile davet kodu oluştur.").size(13.0).color(soluk()));
+                return;
+            }
+            let s = arkadas::simdi();
+            egui::ScrollArea::vertical().id_salt("ana_ark").max_height(180.0).show(ui, |ui| {
+                for a in &arkadaslar {
+                    ui.horizontal(|ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                        let deger = pp.get(&a.kod).copied().unwrap_or(0);
+                        self.avatar_ciz(ui, r.center(), 16.0, &a.ad, deger, false);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new(&a.ad).strong());
+                            let son = son_duyma.get(&a.kod).copied().unwrap_or(0);
+                            let yazi = if son == 0 { "—".to_string() } else if s.saturating_sub(son) < 600 { "● az önce aktifti".to_string() } else { format!("son haber: {}", zaman_yazi(son)) };
+                            ui.label(RichText::new(yazi).size(11.5).color(soluk()));
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let n = okunmamis.get(&a.kod).copied().unwrap_or(0);
+                            let mesaj = if n > 0 { format!("💬 Mesaj ({n})") } else { "💬 Mesaj".to_string() };
+                            if ui.add_sized([120.0, 28.0], egui::Button::new(mesaj).fill(if n > 0 { vurgu().gamma_multiply(0.7) } else { kart2() })).clicked() {
+                                self.dm_acik = Some(a.kod.clone());
+                                self.dm_hata = None;
+                                self.ark.okundu(&a.kod);
+                            }
+                            let yazi = if self.oturum.is_some() { "📞 Odaya çağır" } else { "📞 Ara" };
+                            if ui.add_sized([130.0, 28.0], egui::Button::new(RichText::new(yazi).color(Color32::WHITE)).fill(YESIL.gamma_multiply(0.8))).on_hover_text("Programı açıksa 3 dakika çalar. Kapalıysa açınca cevapsız arama olarak görür.").clicked() {
+                                self.arkadasi_ara(&a.kod);
+                            }
+                        });
+                    });
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+
+    fn dm_penceresi(&mut self, ctx: &egui::Context) {
+        let Some(kod) = self.dm_acik.clone() else { return };
+        let (ad, mesajlar) = {
+            let d = self.ark.durum.lock();
+            let Some(a) = d.kayit.arkadaslar.iter().find(|a| a.kod == kod) else {
+                drop(d);
+                self.dm_acik = None;
+                return;
+            };
+            (a.ad.clone(), d.kayit.mesajlar.get(&kod).cloned().unwrap_or_default())
+        };
+        if self.ark.durum.lock().kayit.okunmamis.contains_key(&kod) {
+            self.ark.okundu(&kod);
+        }
+        let engel = self.ark.dm_engeli();
+        let bugun = self.ark.dm_bugun();
+        let mut acik = true;
+        egui::Window::new(format!("💬 {ad}")).id(egui::Id::new("dm_pencere")).collapsible(false).resizable(false).open(&mut acik).default_pos(ctx.screen_rect().center() - vec2(210.0, 230.0)).show(ctx, |ui| {
+            ui.set_width(420.0);
+            egui::ScrollArea::vertical().id_salt("dm_liste").max_height(320.0).min_scrolled_height(320.0).stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
+                if mesajlar.is_empty() {
+                    ui.label(RichText::new("Henüz mesaj yok. Mesajlar uçtan uca şifrelenir; arkadaşın programı kapalıysa açınca (12 saat içinde) alır.").size(12.5).color(soluk()));
+                }
+                for m in &mesajlar {
+                    let hiza = if m.ben { egui::Layout::right_to_left(egui::Align::TOP) } else { egui::Layout::left_to_right(egui::Align::TOP) };
+                    ui.with_layout(hiza, |ui| {
+                        egui::Frame::new().fill(if m.ben { vurgu().gamma_multiply(0.45) } else { kart2() }).corner_radius(10.0).inner_margin(egui::Margin::symmetric(10, 6)).show(ui, |ui| {
+                            ui.set_max_width(300.0);
+                            ui.vertical(|ui| {
+                                ui.add(egui::Label::new(RichText::new(&m.metin)).wrap());
+                                ui.label(RichText::new(zaman_yazi(m.zaman)).size(10.5).color(soluk()));
+                            });
+                        });
+                    });
+                    ui.add_space(2.0);
+                }
+            });
+            ui.separator();
+            if let Some(e) = &engel {
+                ui.label(RichText::new(format!("⚠ {e}")).color(KIRMIZI).size(12.5));
+            }
+            if let Some(e) = &self.dm_hata {
+                ui.label(RichText::new(format!("⚠ {e}")).color(KIRMIZI).size(12.5));
+            }
+            ui.add_enabled_ui(engel.is_none(), |ui| {
+                ui.horizontal(|ui| {
+                    let r = ui.add_sized([320.0, 28.0], egui::TextEdit::singleline(&mut self.dm_giris).hint_text("Mesaj yaz…").background_color(giris_zemin()));
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.add_sized([80.0, 28.0], egui::Button::new("Gönder")).clicked() || enter {
+                        let metin = std::mem::take(&mut self.dm_giris);
+                        match self.ark.mesaj_yaz(&kod, &metin) {
+                            Ok(()) => self.dm_hata = None,
+                            Err(e) => {
+                                self.dm_hata = Some(e);
+                                self.dm_giris = metin;
+                            }
+                        }
+                        r.request_focus();
+                    }
+                });
+            });
+            ui.label(RichText::new(format!("Bugün {bugun}/{} mesaj gönderimi · peş peşe yazılanlar tek gönderimde gider", arkadas::DM_GUNLUK)).size(11.0).color(soluk()));
+        });
+        if !acik {
+            self.dm_acik = None;
+        }
+    }
+
+    /// Odadaki arkadaşların avatarını hatırla (birkaç saniyede bir).
+    fn pp_esitle(&mut self) {
+        if self.oturum.is_none() || self.pp_zaman.elapsed() < Duration::from_secs(4) {
+            return;
+        }
+        self.pp_zaman = Instant::now();
+        let uyeler: Vec<(String, u32, Option<Arc<Vec<u8>>>)> = {
+            let d = self.ortak.durum.lock();
+            d.uyeler.iter().map(|u| (u.ad.clone(), u.avatar, d.avatarlar.get(&u.avatar).cloned())).collect()
+        };
+        for (ad, deger, bayt) in uyeler {
+            if ad == self.ayar.ad {
+                continue;
+            }
+            if avatar::ozel_mi(deger) {
+                let Some(b) = bayt else { continue }; // bayt gelince kaydederiz
+                let f = pp_dosyasi(deger);
+                if !f.exists() {
+                    let _ = std::fs::create_dir_all(f.parent().unwrap());
+                    let _ = std::fs::write(&f, b.as_slice());
+                }
+            }
+            self.ark.pp_guncelle(&ad, deger);
+        }
+    }
+
     fn arkadas_penceresi(&mut self, ctx: &egui::Context) {
         if !self.ark_acik {
             return;
@@ -1529,7 +1731,8 @@ impl Uygulama {
                 for a in &arkadaslar {
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
-                        self.avatar_ciz(ui, r.center(), 13.0, &a.ad, 0, false);
+                        let deger = self.ark.durum.lock().kayit.pp.get(&a.kod).copied().unwrap_or(0);
+                        self.avatar_ciz(ui, r.center(), 13.0, &a.ad, deger, false);
                         ui.label(RichText::new(&a.ad).strong());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button("✖").on_hover_text("Arkadaşlıktan çıkar").clicked() {
@@ -1650,7 +1853,7 @@ impl Uygulama {
         if let Some((kod, bas)) = aranan {
             let ad = self.ark.durum.lock().kayit.arkadaslar.iter().find(|a| a.kod == kod).map(|a| a.ad.clone()).unwrap_or_default();
             let geldi = self.ortak.durum.lock().uyeler.iter().any(|u| u.ad == ad);
-            if geldi || bas.elapsed() > Duration::from_secs(45) {
+            if geldi || bas.elapsed() > Duration::from_secs(180) {
                 self.ark.durum.lock().aranan = None;
                 if !geldi {
                     self.ark.durum.lock().bildirim = Some((format!("{ad} cevap vermedi."), Instant::now()));
@@ -1708,6 +1911,7 @@ impl Uygulama {
             if let Some(v) = self.avatar_dokulari.get(&deger).filter(|v| !v.is_empty()) {
                 let mut i = 0;
                 if konusuyor && v.len() > 1 {
+                    ui.ctx().request_repaint_after(Duration::from_millis(40));
                     let toplam: u64 = v.iter().map(|x| x.1.max(20) as u64).sum();
                     let mut t = (ui.input(|i| i.time) * 1000.0) as u64 % toplam.max(1);
                     for (j, x) in v.iter().enumerate() {
@@ -1830,14 +2034,14 @@ impl Uygulama {
                 self.ayar.kaydet();
             }
             if susturuldum {
-                ui.add_enabled(false, egui::Button::new(RichText::new("🔇 Kurucu seni susturdu").size(15.0)).fill(KIRMIZI).corner_radius(10.0).min_size(vec2(170.0, 42.0)))
+                ui.add_enabled(false, egui::Button::new(RichText::new("🔇 Susturuldun").size(15.0)).fill(KIRMIZI).corner_radius(10.0).min_size(vec2(150.0, 42.0)))
                     .on_disabled_hover_text("Kurucu susturmayı kaldırana kadar sesin kimseye gitmez.");
             } else {
                 let mik = egui::Button::new(RichText::new(if sus { "🎤 Mikrofon kapalı" } else { "🎤 Mikrofon açık" }).size(15.0).color(if sus { Color32::WHITE } else { yazi() }))
                     .fill(if sus { KIRMIZI } else { kart2() })
                     .corner_radius(10.0)
                     .min_size(vec2(170.0, 42.0));
-                if ui.add(mik).on_hover_text("Ctrl+M").clicked() || ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::M)) {
+                if ui.add_sized([150.0, 42.0], mik).on_hover_text("Ctrl+M").clicked() || ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::M)) {
                     self.sus_degistir(Some(!sus), None);
                 }
             }
@@ -1845,15 +2049,15 @@ impl Uygulama {
                 .fill(if sagir { KIRMIZI } else { kart2() })
                 .corner_radius(10.0)
                 .min_size(vec2(140.0, 42.0));
-            if ui.add(kul).on_hover_text("Kimseyi duymazsın, mikrofonun da kapanır (Ctrl+D)").clicked() || ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::D)) {
+            if ui.add_sized([130.0, 42.0], kul).on_hover_text("Kimseyi duymazsın, mikrofonun da kapanır (Ctrl+D)").clicked() || ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::D)) {
                 self.sus_degistir(None, Some(!sagir));
             }
             let yayinda = self.yayin.is_some();
-            let ekr = egui::Button::new(RichText::new(if yayinda { "⏹ Paylaşımı durdur" } else { "🖥 Ekran paylaş" }).size(15.0).color(if yayinda { Color32::WHITE } else { yazi() }))
+            let ekr = egui::Button::new(RichText::new(if yayinda { "⏹ Durdur" } else { "🖥 Ekran paylaş" }).size(15.0).color(if yayinda { Color32::WHITE } else { yazi() }))
                 .fill(if yayinda { KIRMIZI } else { kart2() })
                 .corner_radius(10.0)
                 .min_size(vec2(150.0, 42.0));
-            if ui.add(ekr).on_hover_text("Ekranını odadakilere göster. Yalnızca \"İzle\" diyenlere gider.").clicked() {
+            if ui.add_sized([150.0, 42.0], ekr).on_hover_text("Ekranını odadakilere göster. Yalnızca \"İzle\" diyenlere gider.").clicked() {
                 if yayinda {
                     self.yayin = None;
                 } else {
@@ -1865,7 +2069,7 @@ impl Uygulama {
             let mut esik = self.ayar.esik_db;
             if self.ayar.bas_konus {
                 ui.label(RichText::new(format!("Konuşmak için {} tuşuna basılı tut", ayar::tus_adi(self.ayar.bas_konus_tus))).color(soluk()));
-            } else if seviye_cubugu(ui, self.ortak.seviye(), &mut esik, (ui.available_width() - 140.0).clamp(80.0, 260.0)) {
+            } else if seviye_cubugu(ui, self.ortak.seviye(), &mut esik, 200.0) {
                 self.ayar.esik_db = esik;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1921,21 +2125,19 @@ impl Uygulama {
                 if ui.add(egui::Button::new("⚙").fill(kart2()).corner_radius(6.0)).on_hover_text("Bu odanın ayarları (sohbet kaydı, kurucu ayarları)").clicked() {
                     self.oda_ayar_acik = !self.oda_ayar_acik;
                 }
-                if ui.add(egui::Button::new("📎 Dosya").fill(kart2()).corner_radius(6.0)).on_hover_text("Resim, video ya da arşiv gönder (kurucu onaylar). Dosyayı pencereye sürükleyip bırakabilirsin.").clicked() {
-                    if let Some(yol) = rfd::FileDialog::new()
-                        .set_title("Gönderilecek dosya")
-                        .add_filter("Resim, video, arşiv", &["png", "jpg", "jpeg", "gif", "webp", "mp4", "webm", "mkv", "zip", "rar", "7z"])
-                        .pick_file()
-                    {
-                        self.ortak.gonder(ortak::Komut::DosyaGonder(yol));
-                    }
-                }
             });
         });
-        // Pencereye sürüklenip bırakılan dosyalar
+        // Pencereye sürüklenip bırakılan dosyalar: ek olarak bekler, Enter / Gönder ile gider.
         let birakilan: Vec<std::path::PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        for yol in birakilan.into_iter().take(3) {
-            self.ortak.gonder(ortak::Komut::DosyaGonder(yol));
+        for yol in birakilan.into_iter().take(5) {
+            match dosya::dosya_turu(&yol) {
+                Ok(_) => self.ekler.push(yol),
+                Err(e) => self.ortak.durum.lock().dosya_uyari = Some(e),
+            }
+        }
+        if ui.ctx().input(|i| !i.raw.hovered_files.is_empty()) {
+            ui.ctx().debug_painter().rect_filled(ui.max_rect(), 8.0, vurgu().gamma_multiply(0.25));
+            ui.ctx().debug_painter().text(ui.max_rect().center(), Align2::CENTER_CENTER, "📎 Bırak: sohbete eklensin", FontId::proportional(20.0), Color32::WHITE);
         }
         if let Some(u) = uyari {
             egui::Frame::new().fill(uyari_renk().0).corner_radius(8.0).inner_margin(8.0).show(ui, |ui| {
@@ -2024,14 +2226,82 @@ impl Uygulama {
             }
         });
         ui.add_space(4.0);
-        // Sesli mesaj: basılı tut, bırakınca gönderilir.
+        // Ctrl+V: panodaki resim (PrtSc) ya da kopyalanmış dosyalar ek olarak eklenir.
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
+            self.panodan_ekle();
+        }
+        // Bekleyen ekler: Enter / Gönder'e basınca gider.
+        let mut sil_ek = None;
+        if !self.ekler.is_empty() || self.bekleyen_sesli.is_some() {
+            egui::Frame::new().fill(kart2()).corner_radius(8.0).inner_margin(6.0).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::horizontal().id_salt("ekler").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (i, yol) in self.ekler.clone().iter().enumerate() {
+                            egui::Frame::new().fill(kart_r()).corner_radius(6.0).inner_margin(4.0).show(ui, |ui| {
+                                ui.set_width(96.0);
+                                ui.vertical(|ui| {
+                                    if !self.ind_dokular.contains_key(yol) {
+                                        let d = kucuk_resim(yol).map(|img| ui.ctx().load_texture(yol.to_string_lossy(), img, egui::TextureOptions::LINEAR));
+                                        self.ind_dokular.insert(yol.clone(), d);
+                                    }
+                                    let (r, _) = ui.allocate_exact_size(vec2(88.0, 56.0), Sense::hover());
+                                    match self.ind_dokular.get(yol) {
+                                        Some(Some(d)) => {
+                                            let [w, h] = d.size();
+                                            let o = (88.0 / w as f32).min(56.0 / h as f32);
+                                            ui.painter().image(d.id(), egui::Rect::from_center_size(r.center(), vec2(w as f32 * o, h as f32 * o)), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
+                                        }
+                                        _ => {
+                                            ui.painter().text(r.center(), Align2::CENTER_CENTER, "📄", FontId::proportional(26.0), yazi());
+                                        }
+                                    }
+                                    ui.horizontal(|ui| {
+                                        let ad = yol.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                                        ui.add(egui::Label::new(RichText::new(kisalt(&ad, 9)).size(11.0)).truncate()).on_hover_text(ad);
+                                        if ui.small_button("✖").on_hover_text("Eki kaldır").clicked() {
+                                            sil_ek = Some(i);
+                                        }
+                                    });
+                                });
+                            });
+                        }
+                        if let Some((v, deger)) = self.bekleyen_sesli.clone() {
+                            egui::Frame::new().fill(kart_r()).corner_radius(6.0).inner_margin(4.0).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let caliyor = self.ortak.calan_sesli.load(Ordering::Relaxed) == deger;
+                                    if ui.button(if caliyor { "⏹" } else { "▶ Dinle" }).clicked() {
+                                        if caliyor {
+                                            self.ortak.calan_sesli.store(0, Ordering::Relaxed);
+                                        } else {
+                                            ses::sesli_cal(self.ortak.clone(), deger, Arc::new(v.clone()));
+                                        }
+                                    }
+                                    ui.label(RichText::new(format!("🎙 {}", sure_kisa(ses::sesli_sure(&v)))).size(13.0));
+                                    if ui.small_button("✖").on_hover_text("Sesli mesajı sil").clicked() {
+                                        self.bekleyen_sesli = None;
+                                    }
+                                });
+                            });
+                        }
+                    });
+                });
+                ui.label(RichText::new("Enter ya da Gönder'e basınca gönderilir.").size(11.0).color(soluk()));
+            });
+        }
+        if let Some(i) = sil_ek {
+            self.ekler.remove(i);
+        }
         let kayitta = self.ortak.kayit.lock().as_ref().map(|k| k.len());
+        let mut gonder = false;
         ui.horizontal(|ui| {
             let etiket = match kayitta {
-                Some(n) => format!("🔴 Kaydediliyor {}  (bırak: gönder)", sure_kisa((n / 48) as u32)),
-                None => "🎙 Sesli mesaj (basılı tut)".into(),
+                Some(n) => format!("🔴 {}", sure_kisa((n / 48) as u32)),
+                None => "🎙".into(),
             };
-            let d = ui.add(egui::Button::new(RichText::new(etiket).size(13.0).color(if kayitta.is_some() { Color32::WHITE } else { yazi() })).fill(if kayitta.is_some() { KIRMIZI } else { kart2() }).corner_radius(6.0).sense(Sense::drag()));
+            let d = ui
+                .add_sized([54.0, 28.0], egui::Button::new(RichText::new(etiket).size(13.0).color(if kayitta.is_some() { Color32::WHITE } else { yazi() })).fill(if kayitta.is_some() { KIRMIZI } else { kart2() }).corner_radius(6.0).sense(Sense::drag()))
+                .on_hover_text("Sesli mesaj: basılı tutup konuş, bırakınca dinleyip gönderebilirsin (en fazla 60 sn)");
             if d.drag_started() {
                 *self.ortak.kayit.lock() = Some(Vec::new());
             }
@@ -2040,13 +2310,26 @@ impl Uygulama {
                 if d.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
                     let ornek = self.ortak.kayit.lock().take().unwrap_or_default();
                     if ornek.len() > 48000 / 2 {
-                        self.ortak.gonder(ortak::Komut::SesliMesaj(ses::sesli_kodla(&ornek)));
+                        let v = ses::sesli_kodla(&ornek);
+                        let deger = avatar::ozet(&v);
+                        self.bekleyen_sesli = Some((v, deger));
                     }
                 }
-                if ui.small_button("✖ İptal").clicked() {
-                    *self.ortak.kayit.lock() = None;
+            }
+            if ui.add_sized([54.0, 28.0], egui::Button::new("📎").fill(kart2()).corner_radius(6.0)).on_hover_text("Dosya ekle (resim, video, arşiv). Sürükleyip bırakabilir ya da Ctrl+V ile yapıştırabilirsin.").clicked() {
+                if let Some(yollar) = rfd::FileDialog::new()
+                    .set_title("Eklenecek dosyalar")
+                    .add_filter("Resim, video, arşiv", &["png", "jpg", "jpeg", "gif", "webp", "mp4", "webm", "mkv", "zip", "rar", "7z"])
+                    .pick_files()
+                {
+                    self.ekler.extend(yollar.into_iter().take(5));
                 }
             }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.add_sized([80.0, 28.0], egui::Button::new(RichText::new("Gönder").color(Color32::WHITE)).fill(vurgu()).corner_radius(6.0)).clicked() {
+                    gonder = true;
+                }
+            });
         });
         let r = ui.add(
             egui::TextEdit::multiline(&mut self.sohbet_girdi)
@@ -2057,7 +2340,7 @@ impl Uygulama {
                 .background_color(giris_zemin()),
         );
         let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
-        if enter {
+        if enter || gonder {
             // Enter'ın eklediği satır sonunu at
             while self.sohbet_girdi.ends_with('\n') {
                 self.sohbet_girdi.pop();
@@ -2066,8 +2349,35 @@ impl Uygulama {
             if !metin.is_empty() {
                 self.ortak.gonder(ortak::Komut::Sohbet(metin));
             }
+            for yol in self.ekler.drain(..) {
+                self.ortak.gonder(ortak::Komut::DosyaGonder(yol));
+            }
+            if let Some((v, _)) = self.bekleyen_sesli.take() {
+                self.ortak.gonder(ortak::Komut::SesliMesaj(v));
+            }
             self.sohbet_girdi.clear();
             r.request_focus();
+        }
+    }
+
+    /// Panodan ek: kopyalanmış dosyalar ya da resim (ekran görüntüsü PNG olarak kaydedilir).
+    fn panodan_ekle(&mut self) {
+        let Ok(mut pano) = arboard::Clipboard::new() else { return };
+        if let Ok(dosyalar) = pano.get().file_list() {
+            if !dosyalar.is_empty() {
+                self.ekler.extend(dosyalar.into_iter().filter(|y| dosya::dosya_turu(y).is_ok()).take(5));
+                return;
+            }
+        }
+        if let Ok(img) = pano.get_image() {
+            let Some(rgba) = image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.bytes.into_owned()) else { return };
+            let klasor = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("SoundCarrier").join("yapistirilan");
+            let _ = std::fs::create_dir_all(&klasor);
+            let ad = format!("Ekran görüntüsü {}.png", gecmis::tarih_saat().replace([':', '.'], "-"));
+            let yol = dosya::bos_ad(&klasor, &ad);
+            if rgba.save(&yol).is_ok() {
+                self.ekler.push(yol);
+            }
         }
     }
 
@@ -2098,15 +2408,18 @@ impl Uygulama {
             ui.label(RichText::new("📎 dosya bilgisi bekleniyor…").color(soluk()).size(13.0));
             return;
         };
-        egui::Frame::new().fill(kart2()).corner_radius(10.0).inner_margin(10.0).show(ui, |ui| {
-            ui.set_max_width(300.0);
-            ui.label(RichText::new(format!("{} {}", k.tur.simge(), k.ad)).strong());
+        // Kart sohbet paneline sığsın: genişlik panele göre, en fazla 300.
+        let gen = (ui.available_width() - 4.0).clamp(140.0, 300.0);
+        let resim_gen = gen - 20.0;
+        egui::Frame::new().fill(kart2()).corner_radius(10.0).inner_margin(10.0).show(ui, |ui| ui.vertical(|ui| {
+            ui.set_width(gen - 20.0);
+            ui.add(egui::Label::new(RichText::new(format!("{} {}", k.tur.simge(), k.ad)).strong()).truncate()).on_hover_text(&k.ad);
             ui.label(RichText::new(dosya::boyut_yazi(k.boyut)).size(12.0).color(soluk()));
             let resmi_goster = |s: &mut Self, ui: &mut egui::Ui| {
                 if let Some(b) = &resim {
                     if let Some(doku) = s.resim_dokusu(ui.ctx(), fno, b) {
                         let o = doku.size_vec2();
-                        let olcek = (280.0 / o.x).min(280.0 / o.y).min(1.0);
+                        let olcek = (resim_gen / o.x).min(280.0 / o.y).min(1.0);
                         ui.add(egui::Image::new(&doku).fit_to_exact_size(o * olcek).corner_radius(6.0));
                     }
                 }
@@ -2160,7 +2473,7 @@ impl Uygulama {
                     }
                 }
             }
-        });
+        }));
     }
 
     fn profil_penceresi(&mut self, ctx: &egui::Context) {
@@ -2467,6 +2780,57 @@ Yasakla: kimliği ve IP adresi bu odanın kara listesine girer, geri giremez.").
                         self.ortak.karistirici.lock().yerel.remove(&ortak::KENDIN_NO);
                     }
                     ui.checkbox(&mut self.ayar.efektler, "Ses efektleri (katılma, ayrılma, susturma, kanal değiştirme)");
+                    ui.horizontal(|ui| {
+                        let mut acik = self.ayar.ses_siniri.is_some();
+                        if ui.checkbox(&mut acik, "🔊 Ses sınırlayıcı").on_hover_text("Kulaklığına gelen ses bu seviyeyi asla aşmaz: biri bağırsa, mikrofonu cızırdasa ya da bir efekt yüksek gelse bile kulağın korunur.").changed() {
+                            self.ayar.ses_siniri = if acik { Some(-6.0) } else { None };
+                        }
+                        if let Some(db) = &mut self.ayar.ses_siniri {
+                            ui.add_sized([180.0, 18.0], egui::Slider::new(db, -24.0..=0.0).step_by(1.0).custom_formatter(|v, _| format!("{v:.0} dB")));
+                            ui.label(RichText::new("(düşük = daha sessiz tavan)").size(11.5).color(soluk()));
+                        }
+                    });
+                    ui.label(RichText::new("Kısayol tuşları (oyundayken de çalışır)").strong());
+                    for (i, ad) in [(0u8, "🎤 Mikrofonu aç / kapat"), (1u8, "🎧 Sesi aç / kapat (sağırlaştır)")] {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([220.0, 20.0], egui::Label::new(ad));
+                            let mevcut = if i == 0 { self.ayar.sus_kisayol } else { self.ayar.sagir_kisayol };
+                            let bekliyor = self.tus_atama.is_some_and(|t| t.0 == i);
+                            let yazi = if bekliyor { "Bir tuşa bas…".to_string() } else { tepsi::kisayol_adi(mevcut) };
+                            if ui.add_sized([150.0, 24.0], egui::Button::new(yazi).fill(if bekliyor { vurgu() } else { kart2() })).on_hover_text("Tıkla, sonra atamak istediğin tuşa (istersen Ctrl / Shift / Alt ile) bas. Esc: iptal").clicked() {
+                                self.tus_atama = Some((i, false));
+                            }
+                            if mevcut != 0 && ui.small_button("✖").on_hover_text("Kısayolu kaldır").clicked() {
+                                if i == 0 {
+                                    self.ayar.sus_kisayol = 0;
+                                } else {
+                                    self.ayar.sagir_kisayol = 0;
+                                }
+                            }
+                        });
+                    }
+                    if let Some((i, serbest)) = self.tus_atama {
+                        ui.ctx().request_repaint_after(Duration::from_millis(30));
+                        let tus = tepsi::basilan_tus();
+                        if !serbest {
+                            // Tıklamadan kalan fare/tuş bırakılsın.
+                            if tus.is_none() {
+                                self.tus_atama = Some((i, true));
+                            }
+                        } else if let Some(k) = tus {
+                            if k & 0xFFFF == 0x1B {
+                                self.tus_atama = None;
+                            } else {
+                                if i == 0 {
+                                    self.ayar.sus_kisayol = k;
+                                } else {
+                                    self.ayar.sagir_kisayol = k;
+                                }
+                                self.tus_atama = None;
+                                self.ayar.kaydet();
+                            }
+                        }
+                    }
                     let st = &ortak::ISTATISTIK;
                     let (n, f, p, b) = (st.normal.load(Ordering::Relaxed), st.fec.load(Ordering::Relaxed), st.plc.load(Ordering::Relaxed), st.bos.load(Ordering::Relaxed));
                     let top = (n + f + p + b).max(1) as f64;
@@ -2563,7 +2927,7 @@ Yasakla: kimliği ve IP adresi bu odanın kara listesine girer, geri giremez.").
                 }
             }
             ui.separator();
-            ui.label(RichText::new(format!("SoundCarrier 1.0 · Opus {} kbps · ChaCha20-Poly1305 şifreleme", self.ayar.bit_hizi)).size(12.0).color(soluk()));
+            ui.label(RichText::new(format!("SoundCarrier 1.1 · Opus {} kbps · ChaCha20-Poly1305 şifreleme", self.ayar.bit_hizi)).size(12.0).color(soluk()));
         });
         if yeniden {
             self.ayar.kaydet();
@@ -2620,6 +2984,8 @@ impl eframe::App for Uygulama {
         }
         self.ip_bilgi_penceresi(ctx);
         self.arkadas_penceresi(ctx);
+        self.dm_penceresi(ctx);
+        self.pp_esitle();
         self.arama_pencereleri(ctx);
         self.yayin_penceresi(ctx);
         self.sunucu_pencereleri(ctx);
@@ -2681,4 +3047,8 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native("SoundCarrier", secenek, Box::new(|cc| Ok(Box::new(Uygulama::yeni(cc)))))
+}
+
+fn pp_dosyasi(deger: u32) -> std::path::PathBuf {
+    std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(|| ".".into()).join("SoundCarrier").join("pp").join(format!("{deger:08x}.bin"))
 }

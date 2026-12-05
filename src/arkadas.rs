@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 const PANO: &str = "https://ntfy.sh";
 /// Bu kadar saniyeden eski arama mesajı çaldırmaz, cevapsız sayılır.
-const ARAMA_OMRU: u64 = 45;
+const ARAMA_OMRU: u64 = 180;
 /// Davet kodu bu kadar saat geçerli.
 const DAVET_SAAT: u64 = 24;
 
@@ -55,6 +55,42 @@ pub struct Kayit {
     pub bekleyen: Vec<(String, u64)>,
     pub cevapsiz: Vec<Cevapsiz>,
     pub son_gorulme: u64,
+    /// Özel mesaj geçmişi: arkadaş kodu -> mesajlar (en fazla DM_GECMIS).
+    pub mesajlar: HashMap<String, Vec<DmMesaj>>,
+    pub okunmamis: HashMap<String, u32>,
+    /// Bugünkü özel mesaj gönderimi: ("gg.aa.yyyy", sayı).
+    pub dm_gun: (String, u32),
+    /// Arkadaşın son bilinen avatarı (odada görülünce güncellenir).
+    pub pp: HashMap<String, u32>,
+    /// Arkadaştan en son ne zaman bir şey duyduk (unix sn).
+    pub son_duyma: HashMap<String, u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct DmMesaj {
+    pub ben: bool,
+    pub metin: String,
+    pub zaman: u64,
+}
+
+/// Günlük özel mesaj gönderim sınırı (ntfy hakkını korumak için).
+pub const DM_GUNLUK: u32 = 100;
+/// ntfy kalan hakkı bunun altına düşünce özel mesaj kapanır, yalnızca arama kalır.
+pub const DM_KOTA_ALT: u32 = 50;
+const DM_GECMIS: usize = 200;
+
+pub fn bugun() -> String {
+    let g = simdi() / 86400 + 719468;
+    // gün sayısından tarih (UTC; yalnızca gün değişimini anlamak için)
+    let era = g / 146097;
+    let doe = g - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{d:02}.{m:02}.{y}")
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -65,6 +101,8 @@ struct Ileti {
     #[serde(default)]
     oda: String,
     kimden: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    metinler: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -98,6 +136,8 @@ pub struct Yonetici {
     dur: Mutex<Arc<AtomicBool>>,
     ortak: Arc<Ortak>,
     pub benim_ad: Mutex<String>,
+    /// Hızlı yazılan özel mesajlar tek gönderimde toplanır: kod -> metinler.
+    dm_kuyruk: Mutex<HashMap<String, Vec<String>>>,
     /// false: yalnızca bellekte (testler), dosyaya yazılmaz.
     kalici: bool,
 }
@@ -170,6 +210,7 @@ impl Yonetici {
             dur: Mutex::new(Arc::new(AtomicBool::new(false))),
             ortak,
             benim_ad: Mutex::new(ad),
+            dm_kuyruk: Mutex::new(HashMap::new()),
             kalici,
         });
         y.clone().yeniden_dinle();
@@ -290,7 +331,37 @@ impl Yonetici {
         let yas = simdi().saturating_sub(zaman);
         let mut d = self.durum.lock();
         let arkadas = d.kayit.arkadaslar.iter().find(|a| a.kod == kod).map(|a| a.ad.clone());
+        if arkadas.is_some() {
+            let e = d.kayit.son_duyma.entry(kod.clone()).or_insert(0);
+            *e = (*e).max(zaman);
+        }
         match il.t.as_str() {
+            "mesaj" => {
+                let Some(ad) = arkadas else { return false };
+                let liste = d.kayit.mesajlar.entry(kod.clone()).or_default();
+                let mut yeni = 0;
+                for m in il.metinler.iter().take(20) {
+                    let metin: String = m.chars().filter(|c| !c.is_control() || *c == '\n').take(2000).collect();
+                    if metin.trim().is_empty() || liste.iter().any(|x| !x.ben && x.zaman == zaman && x.metin == metin) {
+                        continue;
+                    }
+                    liste.push(DmMesaj { ben: false, metin, zaman });
+                    yeni += 1;
+                }
+                if liste.len() > DM_GECMIS {
+                    let fazla = liste.len() - DM_GECMIS;
+                    liste.drain(..fazla);
+                }
+                if yeni > 0 {
+                    *d.kayit.okunmamis.entry(kod).or_insert(0) += yeni;
+                    if yas < 120 {
+                        d.bildirim = Some((format!("💬 {ad} sana mesaj gönderdi."), Instant::now()));
+                        drop(d);
+                        self.ortak.mesaj_sesi();
+                    }
+                }
+                false
+            }
             "istek" => {
                 if d.kayit.davetlerim.iter().any(|x| x.0 == kod) && !d.istekler.iter().any(|i| i.kod == kod) {
                     d.istekler.push(Istek { kod, ad: ad.clone() });
@@ -371,7 +442,7 @@ impl Yonetici {
                 if !hala {
                     return;
                 }
-                if bas.elapsed() > Duration::from_secs(40) {
+                if bas.elapsed() > Duration::from_secs(ARAMA_OMRU) {
                     let mut d = y.durum.lock();
                     if let Some(g) = d.gelen.take() {
                         d.kayit.cevapsiz.push(Cevapsiz { ad: g.ad, zaman: simdi() });
@@ -387,16 +458,19 @@ impl Yonetici {
     }
 
     fn gonder(&self, kod: &str, t: &str, oda: &str) {
-        let il = Ileti { t: t.into(), ad: self.benim_ad.lock().clone(), oda: oda.into(), kimden: self.durum.lock().kayit.cihaz };
+        self.ileti_gonder(kod, Ileti { t: t.into(), ad: self.benim_ad.lock().clone(), oda: oda.into(), kimden: self.durum.lock().kayit.cihaz, metinler: Vec::new() });
+    }
+
+    fn ileti_gonder(&self, kod: &str, il: Ileti) {
         let a = self.anahtar(kod);
         std::thread::spawn(move || {
             let govde = base64::engine::general_purpose::STANDARD.encode(a.kilitle(&serde_json::to_vec(&il).unwrap()));
-            for _ in 0..3 {
-                let r = crate::sinyal::ajan().post(&format!("{PANO}/{}", a.konu)).timeout(Duration::from_secs(10)).send_string(&govde);
-                if r.is_ok() {
-                    return;
+            for _ in 0..2 {
+                match crate::sinyal::yaz(&a.konu, &govde) {
+                    Ok(()) => return,
+                    Err(e) if e.contains("hakkı doldu") => return,
+                    Err(_) => std::thread::sleep(Duration::from_secs(3)),
                 }
-                std::thread::sleep(Duration::from_secs(2));
             }
         });
     }
@@ -508,6 +582,94 @@ impl Yonetici {
         self.clone().yeniden_dinle();
     }
 
+    /// Özel mesaj: hemen geçmişe yazılır, 2 saniye içinde yazılanlarla birlikte tek gönderimde yollanır.
+    pub fn mesaj_yaz(self: &Arc<Self>, kod: &str, metin: &str) -> Result<(), String> {
+        let metin = metin.trim();
+        if metin.is_empty() {
+            return Ok(());
+        }
+        if let Some(e) = self.dm_engeli() {
+            return Err(e);
+        }
+        let ilk = {
+            let mut q = self.dm_kuyruk.lock();
+            let v = q.entry(kod.to_string()).or_default();
+            v.push(metin.chars().take(2000).collect());
+            v.len() == 1
+        };
+        {
+            let mut d = self.durum.lock();
+            let liste = d.kayit.mesajlar.entry(kod.to_string()).or_default();
+            liste.push(DmMesaj { ben: true, metin: metin.chars().take(2000).collect(), zaman: simdi() });
+            if liste.len() > DM_GECMIS {
+                let fazla = liste.len() - DM_GECMIS;
+                liste.drain(..fazla);
+            }
+        }
+        self.kaydet();
+        if ilk {
+            let y = self.clone();
+            let kod = kod.to_string();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(2));
+                let metinler = y.dm_kuyruk.lock().remove(&kod).unwrap_or_default();
+                if metinler.is_empty() {
+                    return;
+                }
+                {
+                    let mut d = y.durum.lock();
+                    let b = bugun();
+                    if d.kayit.dm_gun.0 != b {
+                        d.kayit.dm_gun = (b, 0);
+                    }
+                    d.kayit.dm_gun.1 += 1;
+                }
+                y.kaydet();
+                let il = Ileti { t: "mesaj".into(), ad: y.benim_ad.lock().clone(), oda: String::new(), kimden: y.durum.lock().kayit.cihaz, metinler };
+                y.ileti_gonder(&kod, il);
+            });
+        }
+        Ok(())
+    }
+
+    /// Özel mesaj neden gönderilemez (None: gönderilebilir).
+    pub fn dm_engeli(&self) -> Option<String> {
+        let k = crate::sinyal::KOTA.lock();
+        if k.bilinen && k.kalan < DM_KOTA_ALT {
+            return Some(format!("ntfy günlük hakkı azaldı ({} kaldı): mesajlaşma yarına kadar kapalı, arama çalışır.", k.kalan));
+        }
+        drop(k);
+        let n = self.dm_bugun();
+        if n >= DM_GUNLUK {
+            return Some(format!("Bugünkü {DM_GUNLUK} mesaj gönderim hakkı doldu; arama çalışır."));
+        }
+        None
+    }
+
+    pub fn dm_bugun(&self) -> u32 {
+        let d = self.durum.lock();
+        if d.kayit.dm_gun.0 == bugun() { d.kayit.dm_gun.1 } else { 0 }
+    }
+
+    pub fn okundu(&self, kod: &str) {
+        let degisti = self.durum.lock().kayit.okunmamis.remove(kod).is_some();
+        if degisti {
+            self.kaydet();
+        }
+    }
+
+    /// Odada görülen arkadaşın avatarını hatırla.
+    pub fn pp_guncelle(&self, ad: &str, deger: u32) {
+        let mut d = self.durum.lock();
+        let Some(kod) = d.kayit.arkadaslar.iter().find(|a| a.ad == ad).map(|a| a.kod.clone()) else { return };
+        if d.kayit.pp.get(&kod) == Some(&deger) {
+            return;
+        }
+        d.kayit.pp.insert(kod, deger);
+        drop(d);
+        self.kaydet();
+    }
+
     pub fn cevapsizlari_temizle(&self) {
         self.durum.lock().kayit.cevapsiz.clear();
         self.kaydet();
@@ -518,6 +680,26 @@ impl Yonetici {
 mod test {
     use super::*;
 
+    #[test]
+    fn bugun_tarihi() {
+        let b = bugun();
+        assert_eq!(b.len(), 10, "{b}");
+        assert!(b.ends_with("2026") || b.ends_with("2027"), "{b}");
+        println!("bugun = {b}");
+    }
+
+    #[test]
+    fn dm_gelen_mesaj_kaydedilir() {
+        let ortak = Arc::new(Ortak::yeni(crate::ortak::CanliAyar { sus: false, sagir: false, gurultu: false, yanki: false, esik_db: -50.0, giris_kazanc: 1.0, cikis_ses: 1.0, kendini_duy: false, bas_konus: false, bas_konus_tus: 0x56, kisi_ses: Default::default(), dosya_izin: true, azami_dosya_mb: 1 }));
+        let y = Yonetici::kur(ortak, "A".into(), false);
+        y.durum.lock().kayit.arkadaslar.push(Arkadas { ad: "B".into(), kod: "K".into(), eklendi: 0 });
+        let il = Ileti { t: "mesaj".into(), ad: "B".into(), oda: String::new(), kimden: 7, metinler: vec!["selam".into(), "naber".into()] };
+        y.isle("K".into(), il, simdi());
+        let d = y.durum.lock();
+        assert_eq!(d.kayit.mesajlar["K"].len(), 2);
+        assert_eq!(d.kayit.okunmamis["K"], 2);
+    }
+
     fn bekle(sn: u64, mut f: impl FnMut() -> bool) -> bool {
         let bas = Instant::now();
         while bas.elapsed() < Duration::from_secs(sn) {
@@ -527,6 +709,30 @@ mod test {
             std::thread::sleep(Duration::from_millis(100));
         }
         false
+    }
+
+    /// Gerçek ntfy üzerinden: zaten arkadaş iki taraf, hızlı yazılan 3 mesaj tek gönderimde gider.
+    #[test]
+    #[ignore]
+    fn canli_dm() {
+        let ayar = crate::ortak::CanliAyar { sus: false, sagir: false, gurultu: false, yanki: false, esik_db: -50.0, giris_kazanc: 1.0, cikis_ses: 1.0, kendini_duy: false, bas_konus: false, bas_konus_tus: 0x56, kisi_ses: Default::default(), dosya_izin: true, azami_dosya_mb: 1 };
+        let kod = crate::sifre::yeni_kod();
+        let a = Yonetici::kur(Arc::new(Ortak::yeni(ayar.clone())), "Ayse".into(), false);
+        let b = Yonetici::kur(Arc::new(Ortak::yeni(ayar)), "Burak".into(), false);
+        a.durum.lock().kayit.arkadaslar.push(Arkadas { ad: "Burak".into(), kod: kod.clone(), eklendi: 0 });
+        b.durum.lock().kayit.arkadaslar.push(Arkadas { ad: "Ayse".into(), kod: kod.clone(), eklendi: 0 });
+        b.clone().yeniden_dinle();
+        assert!(bekle(15, || b.durum.lock().baglanti), "dinleyici bağlanmadı");
+        std::thread::sleep(Duration::from_millis(800));
+        let once = crate::sinyal::SUREC_GONDERIM.load(Ordering::Relaxed);
+        for m in ["selam", "naber", "akşam oynuyor muyuz"] {
+            a.mesaj_yaz(&kod, m).unwrap();
+        }
+        assert!(bekle(20, || b.durum.lock().kayit.mesajlar.get(&kod).is_some_and(|v| v.len() == 3)), "mesajlar gelmedi");
+        let harcanan = crate::sinyal::SUREC_GONDERIM.load(Ordering::Relaxed) - once;
+        println!("3 mesaj, {harcanan} gönderim");
+        assert_eq!(harcanan, 1);
+        assert_eq!(a.dm_bugun(), 1);
     }
 
     /// Gerçek ntfy üzerinden: davet, kabul, arama, reddetme, silme.

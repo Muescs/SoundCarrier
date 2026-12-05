@@ -286,3 +286,115 @@ pub fn olustur(ortak: Arc<Ortak>) {
     }
     simge(true);
 }
+
+/// Başlığı verilen pencerede tam siyah pikselleri görünmez yapar (WS_EX_LAYERED + renk anahtarı). Bir kez uygular.
+pub fn saydam_yap(baslik: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowLongPtrW, SetLayeredWindowAttributes, SetWindowLongPtrW, GWL_EXSTYLE, LWA_COLORKEY, WS_EX_LAYERED, WS_EX_TRANSPARENT, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW};
+    let ad: Vec<u16> = baslik.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let h = FindWindowW(std::ptr::null(), ad.as_ptr());
+        if h.is_null() {
+            return;
+        }
+        let stil = GetWindowLongPtrW(h, GWL_EXSTYLE);
+        let istenen = stil | (WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as isize;
+        if stil != istenen {
+            SetWindowLongPtrW(h, GWL_EXSTYLE, istenen);
+            SetLayeredWindowAttributes(h, 0x0000_0000, 255, LWA_COLORKEY);
+        }
+    }
+}
+
+// ---------- Genel kısayol tuşları (oyundayken de çalışır) ----------
+// Değer: alt 16 bit sanal tuş kodu, bit 16 Ctrl, bit 17 Shift, bit 18 Alt. 0 = atanmamış.
+
+pub static KISAYOL_SUS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub static KISAYOL_SAGIR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn basili(vk: i32) -> bool {
+    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) as u16 & 0x8000 != 0 }
+}
+
+fn degistiriciler() -> u32 {
+    (basili(0x11) as u32) << 16 | (basili(0x10) as u32) << 17 | (basili(0x12) as u32) << 18
+}
+
+/// Kısayol şu an basılı mı (değiştiriciler tam eşleşmeli).
+pub fn kisayol_basili(k: u32) -> bool {
+    k != 0 && basili((k & 0xFFFF) as i32) && degistiriciler() == k & 0x7_0000
+}
+
+/// Tuş atama: o an basılan (değiştirici olmayan) ilk tuşu döner.
+pub fn basilan_tus() -> Option<u32> {
+    for vk in 0x08..0xFF {
+        // fare tuşları, Ctrl/Shift/Alt ve sol/sağ türevleri, Windows tuşları hariç
+        if matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
+            continue;
+        }
+        if basili(vk) {
+            return Some(vk as u32 | degistiriciler());
+        }
+    }
+    None
+}
+
+pub fn kisayol_adi(k: u32) -> String {
+    if k == 0 {
+        return "Atanmadı".into();
+    }
+    let mut s = String::new();
+    if k & 0x1_0000 != 0 {
+        s += "Ctrl+";
+    }
+    if k & 0x2_0000 != 0 {
+        s += "Shift+";
+    }
+    if k & 0x4_0000 != 0 {
+        s += "Alt+";
+    }
+    let vk = k & 0xFFFF;
+    let ad = match vk {
+        0x70..=0x87 => format!("F{}", vk - 0x6F),
+        0x30..=0x39 | 0x41..=0x5A => char::from(vk as u8).to_string(),
+        0x60..=0x69 => format!("Num {}", vk - 0x60),
+        0x13 => "Pause".into(),
+        0x14 => "Caps Lock".into(),
+        0x91 => "Scroll Lock".into(),
+        0x2D => "Insert".into(),
+        0x2E => "Delete".into(),
+        0x24 => "Home".into(),
+        0x23 => "End".into(),
+        0x21 => "Page Up".into(),
+        0x22 => "Page Down".into(),
+        0x20 => "Boşluk".into(),
+        0xC0 => "\"".into(),
+        _ => format!("Tuş {vk}"),
+    };
+    s + &ad
+}
+
+/// Arka planda kısayolları dinler; basılınca mikrofonu / sesi aç-kapa.
+pub fn kisayollari_dinle(ortak: std::sync::Arc<crate::ortak::Ortak>) {
+    std::thread::spawn(move || {
+        let (mut onceki_sus, mut onceki_sagir) = (false, false);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let ks = KISAYOL_SUS.load(std::sync::atomic::Ordering::Relaxed);
+            let kg = KISAYOL_SAGIR.load(std::sync::atomic::Ordering::Relaxed);
+            let s = kisayol_basili(ks);
+            let g = kisayol_basili(kg);
+            if s && !onceki_sus {
+                let sus = ortak.ayar.lock().sus;
+                ortak.sus_ayarla(Some(!sus), None);
+                yeniden_ciz();
+            }
+            if g && !onceki_sagir {
+                let sagir = ortak.ayar.lock().sagir;
+                ortak.sus_ayarla(None, Some(!sagir));
+                yeniden_ciz();
+            }
+            onceki_sus = s;
+            onceki_sagir = g;
+        }
+    });
+}

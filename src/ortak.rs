@@ -406,6 +406,8 @@ pub struct Ortak {
     pub kayit: Mutex<Option<Vec<f32>>>,
     /// Şu an çalan sesli mesaj (0: yok).
     pub calan_sesli: AtomicU32,
+    /// Denenmiş son kurucu duyurusu (aynı eski duyuruyla tekrar tekrar gönderim yapılmasın).
+    pub son_duyuru: Mutex<Option<u64>>,
     pub bozucu: Mutex<Bozucu>,
 }
 
@@ -463,6 +465,7 @@ impl Ortak {
             paylasilacak: Mutex::new(Vec::new()),
             kayit: Mutex::new(None),
             calan_sesli: AtomicU32::new(0),
+            son_duyuru: Mutex::new(None),
             sifir_sinyal: AtomicBool::new(false),
             bozucu: Mutex::new(Bozucu::default()),
         }

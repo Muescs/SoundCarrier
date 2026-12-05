@@ -32,6 +32,11 @@ pub struct Ayarlar {
     pub vurgu: [u8; 3],
     /// Oyun içi kenar listesi (sesteki kişiler, ekranın kenarında).
     pub kenar_listesi: bool,
+    /// Çıkış ses sınırı (dBFS); None: kapalı.
+    pub ses_siniri: Option<f32>,
+    /// Genel kısayollar (tepsi::kisayol_adi biçimi), 0 = yok.
+    pub sus_kisayol: u32,
+    pub sagir_kisayol: u32,
     /// 0: sol üst, 1: sağ üst, 2: sol orta, 3: sağ orta
     pub kenar_konum: u8,
     /// 0: baş harf, 1..=16 hazır, diğer: özel resim (avatar.bin).
@@ -69,6 +74,9 @@ impl Default for Ayarlar {
             acik_tema: false,
             vurgu: [99, 102, 241],
             kenar_listesi: true,
+            ses_siniri: Some(-6.0),
+            sus_kisayol: 0,
+            sagir_kisayol: 0,
             kenar_konum: 0,
             avatar: 0,
             efektler: true,
