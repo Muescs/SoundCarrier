@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 
 pub const PARCA: usize = 1000;
-pub const AZAMI: usize = 64 * 1024;
+pub const AZAMI: usize = 256 * 1024;
 /// Parça parça taşınan her veri (avatar, sesli mesaj) en fazla.
 pub const BLOB_AZAMI: usize = 256 * 1024;
 
@@ -63,10 +63,22 @@ pub fn kayitli() -> Option<Vec<u8>> {
     std::fs::read(dosya_yolu()).ok().filter(|b| b.len() <= AZAMI)
 }
 
-fn kare_kirp(img: &RgbaImage, boyut: u32) -> RgbaImage {
+/// Kırpma: (x, y, kenar) kaynak pikselde. None: ortadan kare.
+pub type Kirpma = Option<(u32, u32, u32)>;
+
+fn kare_kirp(img: &RgbaImage, boyut: u32, kirpma: Kirpma) -> RgbaImage {
     let (w, h) = img.dimensions();
-    let k = w.min(h);
-    let kirp = image::imageops::crop_imm(img, (w - k) / 2, (h - k) / 2, k, k).to_image();
+    let (x, y, k) = match kirpma {
+        Some((x, y, k)) => {
+            let k = k.clamp(1, w.min(h));
+            (x.min(w - k), y.min(h - k), k)
+        }
+        None => {
+            let k = w.min(h);
+            ((w - k) / 2, (h - k) / 2, k)
+        }
+    };
+    let kirp = image::imageops::crop_imm(img, x, y, k, k).to_image();
     image::imageops::resize(&kirp, boyut, boyut, image::imageops::FilterType::Triangle)
 }
 
@@ -92,22 +104,43 @@ fn coz(b: &[u8], azami_kare: usize) -> Result<Vec<(RgbaImage, u32)>, String> {
     }
 }
 
-/// Seçilen dosyayı avatara çevirir: kare kırpar, küçültür, 64 KB'a sığdırır.
-pub fn hazirla(yol: &std::path::Path) -> Result<Vec<u8>, String> {
+/// Kırpma ekranı için ilk kare (en fazla 480 piksel) ve özgün boyut.
+pub fn onizleme(yol: &std::path::Path) -> Result<(RgbaImage, u32, u32), String> {
+    let b = std::fs::read(yol).map_err(|e| format!("Dosya okunamadı: {e}"))?;
+    let ilk = coz(&b, 1)?.into_iter().next().ok_or("Resim boş.")?.0;
+    let (w, h) = ilk.dimensions();
+    let kucuk = if w.max(h) > 480 { image::imageops::resize(&ilk, w * 480 / w.max(h), h * 480 / w.max(h), image::imageops::FilterType::Triangle) } else { ilk };
+    Ok((kucuk, w, h))
+}
+
+/// Seçilen dosyayı avatara çevirir: kare kırpar, küçültür, 256 KB'a sığdırır.
+/// Önce kare atmadan küçültmeyi dener (GIF akıcı kalsın), en son kare atlar.
+pub fn hazirla(yol: &std::path::Path, kirpma: Kirpma) -> Result<Vec<u8>, String> {
     let b = std::fs::read(yol).map_err(|e| format!("Dosya okunamadı: {e}"))?;
     if b.len() > 40 * 1024 * 1024 {
         return Err("Dosya çok büyük (en fazla 40 MB).".into());
     }
     let kareler = coz(&b, 150)?;
-    for boyut in [128u32, 96, 80, 64, 48] {
-        for adim in [1usize, 2, 3, 4, 6] {
+    let mut denemeler = Vec::new();
+    for adim in [1usize, 2] {
+        for boyut in [128u32, 112, 96, 80, 64] {
+            denemeler.push((boyut, adim));
+        }
+    }
+    for adim in [3usize, 4, 6] {
+        for boyut in [80u32, 64, 48] {
+            denemeler.push((boyut, adim));
+        }
+    }
+    for (boyut, adim) in denemeler {
+        {
             if kareler.len() == 1 && adim > 1 {
                 break;
             }
             let mut secilen: Vec<(RgbaImage, u32)> = Vec::new();
             for (i, (img, ms)) in kareler.iter().enumerate() {
                 if i % adim == 0 {
-                    secilen.push((kare_kirp(img, boyut), *ms));
+                    secilen.push((kare_kirp(img, boyut, kirpma), *ms));
                 } else if let Some(son) = secilen.last_mut() {
                     son.1 += *ms; // atlanan karenin süresi öncekine eklenir (hız aynı kalır)
                 }
@@ -203,7 +236,7 @@ mod test {
         }
         let yol = std::env::temp_dir().join(format!("sc-avatar-{}.gif", rand::random::<u32>()));
         std::fs::write(&yol, &gif).unwrap();
-        let b = hazirla(&yol).unwrap();
+        let b = hazirla(&yol, None).unwrap();
         let _ = std::fs::remove_file(&yol);
         assert!(b.len() <= AZAMI);
         let k = kareler(&b).unwrap();
@@ -219,5 +252,18 @@ mod test {
         }
         assert_eq!(sonuc.as_deref(), Some(b.as_slice()));
         assert!(ozel_mi(ozet(&b)));
+    }
+}
+
+#[cfg(test)]
+mod gif_hiz_test {
+    #[test]
+    #[ignore]
+    fn gif_kare_korunur() {
+        let yol = std::env::var("SC_GIF").unwrap();
+        let b = super::hazirla(std::path::Path::new(&yol), None).unwrap();
+        let k = super::kareler(&b).unwrap();
+        let ms: u32 = k.iter().map(|x| x.3).sum();
+        println!("boyut {} KB, {} kare, {}x{}, ortalama {} ms/kare", b.len() / 1024, k.len(), k[0].1, k[0].2, ms / k.len() as u32);
     }
 }

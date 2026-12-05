@@ -155,6 +155,7 @@ fn akislari_ac(ortak: &Arc<Ortak>, giris_adi: &str, cikis_adi: &str, dur: &Arc<A
     let mut bekleyen: std::collections::VecDeque<f32> = Default::default();
     // Ses sınırlayıcı: ani yüksek sesler (bağırma, cızırtı, efekt) eşiği aşamaz. Anında kısar, ~50 ms'de geri açar.
     let mut kazanc = 1.0f32;
+    let mut zarf = 0.0f32;
     let mut doldur = move |veri: &mut dyn FnMut(usize, f32), kare_sayisi: usize| {
         let ayar = o2.ayar.lock().clone();
         let yayinda = o2.yayinda.load(std::sync::atomic::Ordering::Relaxed);
@@ -165,14 +166,15 @@ fn akislari_ac(ortak: &Arc<Ortak>, giris_adi: &str, cikis_adi: &str, dur: &Arc<A
         while bekleyen.len() < kare_sayisi {
             let mut x = k.bir_ornek(&ayar);
             if esik > 0.0 {
-                let a = x.abs() * kazanc;
-                if a > esik {
-                    kazanc = esik / x.abs();
-                } else {
-                    kazanc += (1.0 - kazanc) * 0.0004;
-                }
-                x = (x * kazanc).clamp(-esik, esik);
+                // Yumuşak sınırlayıcı: zarf (tepe izleyici) hızlı yükselir (~1 ms), yavaş iner (~150 ms);
+                // kazanç zarftan hesaplanır ve yavaşça değişir: dalga biçimi kesilmez, cızırtı/patlama olmaz.
+                let a = x.abs();
+                zarf = if a > zarf { zarf + (a - zarf) * 0.5 } else { zarf * 0.99986 };
+                let hedef = if zarf > esik { esik / zarf } else { 1.0 };
+                kazanc += (hedef - kazanc) * if hedef < kazanc { 0.02 } else { 0.0003 };
+                x *= kazanc;
             }
+            x = x.clamp(-1.0, 1.0);
             if ayar.yanki {
                 calinan.push_back(x);
             }
@@ -445,6 +447,7 @@ fn mikrofon_dongusu(ortak: Arc<Ortak>, rx: Receiver<Vec<f32>>, dur: Arc<AtomicBo
     let mut ham = [0f32; DenoiseState::FRAME_SIZE];
     let mut uzatma = 0u32; // konuşma bitince kısa süre daha gönder (kelime sonları kesilmesin)
     let mut kare_acik = false;
+    let mut onceki_acik = false;
     let mut ilk = true;
     let mut sifir_kare = 0u32;
     let mut yanki: Option<YankiEngelleyici> = None;
@@ -505,6 +508,7 @@ fn mikrofon_dongusu(ortak: Arc<Ortak>, rx: Receiver<Vec<f32>>, dur: Arc<AtomicBo
             };
             let gonder = acik && !ayar.sus && !ayar.sagir;
             kare_acik |= gonder;
+
             kare.extend(kaynak.iter().map(|x| x / 32768.0));
             if kare.len() >= KARE {
                 ortak.konusuyor.store(kare_acik, Ordering::Relaxed);
@@ -513,6 +517,26 @@ fn mikrofon_dongusu(ortak: Arc<Ortak>, rx: Receiver<Vec<f32>>, dur: Arc<AtomicBo
                         k.extend_from_slice(&kare);
                     }
                 }
+                // Kapı açılırken ses yumuşakça başlar (5 ms), kapanırken bir kare boyunca sıfıra iner:
+                // dalganın ortasından başlayıp kesilen ses karşı tarafta "çıt/patlama" yapar.
+                if kare_acik && !onceki_acik {
+                    for (i, x) in kare.iter_mut().take(240).enumerate() {
+                        *x *= i as f32 / 240.0;
+                    }
+                } else if !kare_acik && onceki_acik && !ayar.sus && !ayar.sagir {
+                    let n = kare.len() as f32;
+                    for (i, x) in kare.iter_mut().enumerate() {
+                        *x *= 1.0 - i as f32 / n;
+                    }
+                    if let Some(p) = kodlayici.kodla(&kare) {
+                        ortak.gonder(Komut::Ses(p));
+                    }
+                    // Opus ~6,5 ms geriden gelir: sönmenin sonu da karşıya ulaşsın diye bir sessiz kare.
+                    if let Some(p) = kodlayici.kodla(&vec![0.0; KARE]) {
+                        ortak.gonder(Komut::Ses(p));
+                    }
+                }
+                onceki_acik = kare_acik;
                 if kare_acik {
                     if ayar.kendini_duy {
                         ortak.karistirici.lock().it(KENDIN_NO, &kare);

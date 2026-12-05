@@ -9,7 +9,7 @@
 //!
 //! Paket: [0x5C] [nonce 12] [şifreli: tür(1) + içerik] [etiket 16]
 
-use crate::ortak::{Asama, Komut, Mesaj, Ortak, Rol, Uye, KANALLAR};
+use crate::ortak::{Asama, Komut, Mesaj, Ortak, Rol, Uye, KANALLAR, KANAL_YOK};
 use crate::sifre::Anahtar;
 use crate::sinyal::{self, Davet};
 use crate::stun;
@@ -55,6 +55,8 @@ const YAYIN_SES: u8 = 21;
 const IZLE: u8 = 22;
 /// Tam kare isteği. İzleyici -> kurucu: [no 2][yayıncı 2]; kurucu -> yayıncı: []
 const ANAHTAR: u8 = 23;
+/// Kurucu -> katılan: seni şu ses kanalına taşıdım [kanal 1].
+const TASI: u8 = 24;
 /// Yayın sesinin karıştırıcıdaki numarası: yayıncı no + bu.
 pub const YAYIN_SES_NO: u16 = 0x2000;
 
@@ -204,6 +206,8 @@ pub fn baslat(ortak: Arc<Ortak>, rol: Rol, kod: String, ad: String, azami_kisi: 
 
 struct Ag {
     sok: UdpSocket,
+    /// Soket IPv6 + IPv4 birlikte (çift yığın): IPv4 hedefler "::ffff:a.b.c.d" biçimine çevrilir.
+    cift: bool,
     anahtar: Arc<Anahtar>,
     ortak: Arc<Ortak>,
     /// Bozucu titreme uyguladığında bekletilen paketler (çıkış zamanına göre).
@@ -218,7 +222,21 @@ impl Ag {
         d.extend_from_slice(icerik);
         let mut p = vec![SIHIR];
         p.extend(self.anahtar.kilitle(&d));
-        let _ = self.sok.send_to(&p, hedef);
+        self.ham(&p, hedef);
+    }
+
+    fn ham(&self, p: &[u8], hedef: SocketAddr) {
+        let hedef = match hedef {
+            SocketAddr::V4(a) if self.cift => SocketAddr::new(IpAddr::V6(a.ip().to_ipv6_mapped()), a.port()),
+            SocketAddr::V6(_) if !self.cift => return,
+            h => h,
+        };
+        let _ = self.sok.send_to(p, hedef);
+    }
+
+    fn ham_al(&self, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
+        let (n, k) = self.sok.recv_from(buf).ok()?;
+        Some((n, duz_adres(k)))
     }
 
     fn ac(&self, p: &[u8]) -> Option<(u8, Vec<u8>)> {
@@ -242,7 +260,7 @@ impl Ag {
                 return self.ac(&p).map(|(t, i)| (t, i, kimden));
             }
         }
-        let (n, kimden) = self.sok.recv_from(buf).ok()?;
+        let (n, kimden) = self.ham_al(buf)?;
         let b = self.ortak.bozucu.lock().clone();
         if b.kesik || (b.kayip > 0.0 && rand::thread_rng().gen_bool(b.kayip.min(1.0))) {
             return None;
@@ -254,6 +272,59 @@ impl Ag {
             return None;
         }
         self.ac(&buf[..n]).map(|(t, i)| (t, i, kimden))
+    }
+}
+
+/// "::ffff:1.2.3.4" -> 1.2.3.4 (çift yığın soketten gelen IPv4 adresleri).
+fn duz_adres(a: SocketAddr) -> SocketAddr {
+    match a {
+        SocketAddr::V6(v) => match v.ip().to_ipv4_mapped() {
+            Some(ip) => SocketAddr::new(IpAddr::V4(ip), v.port()),
+            None => a,
+        },
+        a => a,
+    }
+}
+
+/// İnternete açık (küresel) IPv6 adresleri: IPv6'da NAT yok, doğrudan ulaşılabilir.
+pub fn ipv6_adresleri(port: u16) -> Vec<SocketAddr> {
+    let mut v = Vec::new();
+    if let Ok(liste) = if_addrs::get_if_addrs() {
+        for a in liste {
+            if let IpAddr::V6(ip) = a.ip() {
+                if ip.segments()[0] & 0xe000 == 0x2000 && !v.iter().any(|x: &SocketAddr| x.ip() == IpAddr::V6(ip)) {
+                    v.push(SocketAddr::new(IpAddr::V6(ip), port));
+                }
+            }
+        }
+    }
+    v.truncate(3);
+    v
+}
+
+/// Varsayılan: hem IPv6 hem IPv4 dinleyen tek soket. Olmazsa yalnızca IPv4.
+fn cift_soket(port: u16) -> Option<UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let s = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)).ok()?;
+    s.set_only_v6(false).ok()?;
+    if s.bind(&SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into()).is_err() {
+        s.bind(&SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)).into()).ok()?;
+    }
+    Some(s.into())
+}
+
+/// Kurucu her açılışta aynı yerel portu kullanır (koddan türetilir): modem çoğu zaman aynı dış portu verir,
+/// adres değişmezse yeniden duyuru gerekmez.
+fn sabit_port(anahtar: &Anahtar) -> u16 {
+    let h = anahtar.konu.bytes().fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+    20000 + (h % 40000) as u16
+}
+
+/// Oda kapanınca modemde açılan port yönlendirmesini siler.
+struct PortKapat;
+impl Drop for PortKapat {
+    fn drop(&mut self) {
+        crate::nat::port_kapat();
     }
 }
 
@@ -587,21 +658,28 @@ fn baglan_ve_calis(
     // Deneme: SC_YEREL_IP(_SUNUCU/_ISTEMCI) ile soket belirli bir ağ bağdaştırıcısına bağlanır.
     let rol_ip = std::env::var(if rol == Rol::Sunucu { "SC_YEREL_IP_SUNUCU" } else { "SC_YEREL_IP_ISTEMCI" });
     let baglan = rol_ip.or_else(|_| std::env::var("SC_YEREL_IP")).map(|ip| format!("{ip}:0")).unwrap_or_else(|_| "0.0.0.0:0".into());
-    let sok = UdpSocket::bind(&baglan).map_err(|e| Hata::Kalici(format!("soket açılamadı: {e}")))?;
+    let varsayilan = baglan.starts_with("0.0.0.0") && std::env::var_os("SC_SADECE_IPV4").is_none();
+    let istenen = if rol == Rol::Sunucu { sabit_port(anahtar) } else { 0 };
+    let (sok, cift) = match varsayilan.then(|| cift_soket(istenen)).flatten() {
+        Some(s) => (s, true),
+        None => (UdpSocket::bind(&baglan).map_err(|e| Hata::Kalici(format!("soket açılamadı: {e}")))?, false),
+    };
     let port = sok.local_addr().map(|a| a.port()).unwrap_or(0);
-    let mut ag = Ag { sok, anahtar: anahtar.clone(), ortak: ortak.clone(), bekleyen: BinaryHeap::new(), sayac: 0 };
+    // Kurucu: modemde portu açmayı dene (UPnP), STUN ile aynı anda.
+    let upnp = (rol == Rol::Sunucu && varsayilan && std::env::var_os("SC_UPNP_YOK").is_none()).then(|| std::thread::spawn(move || crate::nat::port_ac(port)));
+    let mut ag = Ag { sok, cift, anahtar: anahtar.clone(), ortak: ortak.clone(), bekleyen: BinaryHeap::new(), sayac: 0 };
 
     // 1) Dış adres (STUN)
     let stunlar = stun::adresler();
     for s in &stunlar {
-        let _ = ag.sok.send_to(&stun::istek(), s);
+        ag.ham(&stun::istek(), *s);
     }
     ag.sok.set_read_timeout(Some(Duration::from_millis(100))).ok();
     let mut dis = None;
     let bas = Instant::now();
     let mut buf = vec![0u8; 2048];
     while bas.elapsed() < Duration::from_millis(2500) && dis.is_none() {
-        if let Ok((n, _)) = ag.sok.recv_from(&mut buf) {
+        if let Some((n, _)) = ag.ham_al(&mut buf) {
             dis = stun::coz(&buf[..n]);
         }
     }
@@ -613,7 +691,34 @@ fn baglan_ve_calis(
                 d.yaz(format!("Dış adres bulundu (port {})", a.port()));
                 adaylar.push(SocketAddr::V4(a));
             }
-            None => d.yaz("Dış adres bulunamadı; yalnızca yerel ağ / Radmin üzerinden bağlanılabilir."),
+            None => d.yaz("Dış IPv4 adresi bulunamadı."),
+        }
+    }
+    let mut _port_kapat = None;
+    if let Some(h) = upnp {
+        // UPnP en fazla ~3 sn daha beklenir; cevap vermeyen modem bağlantıyı geciktirmesin.
+        let bas = Instant::now();
+        while !h.is_finished() && bas.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if h.is_finished() {
+            if let Ok(Some(a)) = h.join() {
+                ortak.durum.lock().yaz(format!("Modemde port açıldı (UPnP): herkes doğrudan bağlanabilir (port {}).", a.port()));
+                _port_kapat = Some(PortKapat);
+                if !adaylar.contains(&a) {
+                    adaylar.insert(0, a);
+                }
+            }
+        }
+    }
+    if cift {
+        let v6 = ipv6_adresleri(port);
+        if !v6.is_empty() {
+            ortak.durum.lock().yaz(format!("IPv6 adresi var ({} adet): NAT'sız doğrudan bağlantı da denenecek.", v6.len()));
+        }
+        let yer = adaylar.len().min(if dis.is_some() { 1 } else { 0 } + if _port_kapat.is_some() { 1 } else { 0 });
+        for (i, a) in v6.into_iter().enumerate() {
+            adaylar.insert(yer + i, a);
         }
     }
     if std::env::var_os("SC_SADECE_DIS").is_none() && baglan.starts_with("0.0.0.0") {
@@ -647,6 +752,21 @@ fn baglan_ve_calis(
                         let a5 = a4.clone();
                         let o4 = o2.clone();
                         std::thread::spawn(move || {
+                            // Aynı kodla, aynı adreslerle yeniden açıldıysa panodaki eski duyuru hâlâ geçerli: gönderim yok.
+                            let mut yeni: Vec<String> = d.aday.clone();
+                            yeni.sort();
+                            // Ama duyurudan sonra biri katıldıysa o kişi geri dönmek için yeni duyuruyu bekliyor olabilir: o zaman gönder.
+                            let liste = sinyal::eski_mesajlar(&a5);
+                            let son = liste.iter().rposition(|x| x.t == "acildi");
+                            if let Some(i) = son {
+                                let mut ea = liste[i].aday.clone();
+                                ea.sort();
+                                let bekleyen_var = liste[i + 1..].iter().any(|x| x.t == "katil");
+                                if ea == yeni && !bekleyen_var {
+                                    o4.durum.lock().yaz("Adresin değişmemiş: eski duyuru kullanılıyor (gönderim yok).");
+                                    return;
+                                }
+                            }
                             if let Err(e) = sinyal::gonder(&a5, &d) {
                                 o4.durum.lock().yaz(e);
                             }
@@ -675,8 +795,9 @@ fn baglan_ve_calis(
             let eski = sinyal::eski_mesajlar(anahtar);
             let duyuru = eski.iter().rev().find(|d| d.t == "acildi").cloned();
             let denenen = *ortak.son_duyuru.lock();
-            // Yeniden bağlanırken aynı (eski) duyuruyu tekrar denemeyiz: kurucunun yenisini bekleriz.
-            let kullan = duyuru.filter(|d| !yeniden || Some(d.id) != denenen);
+            // Yeniden bağlanırken: kopan bizim internetimiz olabilir, eski duyuruyu bir kez daha deneriz (1 gönderim).
+            // O da tutmadıysa kurucu düşmüştür: gönderim harcamadan yeni duyurusunu bekleriz.
+            let kullan = duyuru.filter(|d| !yeniden || Some(d.id) != denenen || ortak.eski_denendi.lock().replace(d.id) != Some(d.id));
             let t = olay_tx.clone();
             let adaylar2 = aday_yazi.clone();
             let bulundu = Arc::new(AtomicBool::new(false));
@@ -694,6 +815,8 @@ fn baglan_ve_calis(
             let t2 = olay_tx.clone();
             let gordu = kullan.is_some();
             let bekle_yeni = yeniden && !gordu;
+            // Eski duyuruyu yeniden deniyoruz: tutmazsa ikinci gönderim yerine yeni duyuru beklenir.
+            let eski_tekrar = yeniden && kullan.as_ref().is_some_and(|d| Some(d.id) == denenen);
             let o6 = ortak.clone();
             // 2) Katılma gönderimleri: en fazla 2 (duyuru varsa çoğu zaman 1).
             let baglandi_mi = move |o: &Ortak| matches!(o.durum.lock().asama, Asama::Odada);
@@ -708,21 +831,23 @@ fn baglan_ve_calis(
                     }
                     false
                 };
-                let mut gordu = gordu;
-                if bekle_yeni {
-                    // Kurucu düşmüş: yeni duyurusunu dinle (gönderim yok); 5 dakikada bir yedek deneme.
-                    let mut geldi = false;
+                // Kurucu düşmüş: yeni duyurusunu dinle (gönderim yok); 5 dakikada bir yedek deneme.
+                let yeni_bekle = || -> Option<bool> {
                     for _ in 0..3000 {
                         if iptal(&b2, &pd) {
-                            return;
+                            return None;
                         }
                         if tetik_rx.try_recv().is_ok() {
-                            geldi = true;
-                            break;
+                            return Some(true);
                         }
                         std::thread::sleep(Duration::from_millis(100));
                     }
-                    gordu = geldi;
+                    Some(false)
+                };
+                let mut gordu = gordu;
+                if bekle_yeni {
+                    let Some(g) = yeni_bekle() else { return };
+                    gordu = g;
                 }
                 let gonder = |gordum: bool| -> bool {
                     let d = Davet { t: "katil".into(), id: davet_id, aday: adaylar2.clone(), duyuru_gordum: gordum };
@@ -732,8 +857,17 @@ fn baglan_ve_calis(
                     }
                     true
                 };
-                if !gonder(gordu) || bekle(8) {
+                if !gonder(gordu) {
                     return;
+                }
+                if bekle(8) {
+                    return;
+                }
+                if eski_tekrar {
+                    let Some(g) = yeni_bekle() else { return };
+                    if !gonder(g) || bekle(8) {
+                        return;
+                    }
                 }
                 // Cevap / bağlantı yok: bir kez daha, bu sefer kurucudan cevap isteyerek.
                 if !gonder(false) || bekle(10) {
@@ -782,6 +916,7 @@ struct Uzak {
     avatar: u32,
     kanal: u8,
     yayinda: bool,
+    renk: u32,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -904,7 +1039,7 @@ fn sunucu(ortak: &Arc<Ortak>, ag: &mut Ag, ad: &str, azami_kisi: usize, dur: &At
                     let paket = ses_paketi(0, sira, &p);
                     let benim_kanal = ortak.kanal.load(Ordering::Relaxed);
                     for u in uzaklar.values() {
-                        if !u.sagir && u.kanal == benim_kanal {
+                        if !u.sagir && u.kanal == benim_kanal && benim_kanal != KANAL_YOK {
                             ag.yolla(u.adres, SES, &paket);
                         }
                     }
@@ -965,6 +1100,15 @@ fn sunucu(ortak: &Arc<Ortak>, ag: &mut Ag, ad: &str, azami_kisi: usize, dur: &At
                         } else if let Some(i) = yeni_indirme(Amac::Kullanici, k) {
                             indirmeler.push(i);
                         }
+                    }
+                }
+                Komut::Tasi(no, kanal) => {
+                    if let Some(u) = uzaklar.get_mut(&no) {
+                        u.kanal = kanal;
+                        ag.yolla(u.adres, TASI, &[kanal]);
+                        let ad = u.ad.clone();
+                        ortak.durum.lock().yaz(format!("{ad} → {} kanalına taşındı.", KANALLAR.get(kanal as usize).copied().unwrap_or("ses dışı")));
+                        uyeler_degisti = true;
                     }
                 }
                 Komut::Sustur(no, evet) => {
@@ -1103,7 +1247,7 @@ fn sunucu(ortak: &Arc<Ortak>, ag: &mut Ag, ad: &str, azami_kisi: usize, dur: &At
             // Modemdeki kapı kapanmasın diye STUN'a ara ara uğra.
             son_stun = simdi;
             for s in stunlar.iter().take(1) {
-                let _ = ag.sok.send_to(&stun::istek(), s);
+                ag.ham(&stun::istek(), *s);
             }
         }
         guvenilir.yinele(ag);
@@ -1140,7 +1284,7 @@ fn sunucu(ortak: &Arc<Ortak>, ag: &mut Ag, ad: &str, azami_kisi: usize, dur: &At
         for n in kopan {
             if let Some(u) = uzaklar.remove(&n) {
                 sahip_gitti(n, &mut dosya_kayit, &uzaklar, ag, ortak);
-                ortak.durum.lock().yaz(format!("{} bağlantısı koptu.", u.ad));
+                { let mut d = ortak.durum.lock(); d.yaz(format!("{} bağlantısı koptu.", u.ad)); katilma_satiri(&mut d, &u.ad, false); }
                 ortak.karistirici.lock().kaldir(n);
                 ortak.zil(false);
                 uyeler_degisti = true;
@@ -1158,13 +1302,14 @@ fn sunucu(ortak: &Arc<Ortak>, ag: &mut Ag, ad: &str, azami_kisi: usize, dur: &At
             }
         }
         if uyeler_degisti || simdi.duration_since(son_uye) > Duration::from_secs(2) {
-            let mut liste = vec![Uye { no: 0, ad: ad.to_string(), sus: ben_sus, sagir: ben_sagir, ping: None, susturuldu: false, avatar: benim_avatar, kanal: ortak.kanal.load(Ordering::Relaxed), yayinda: ortak.yayinda.load(Ordering::Relaxed) }];
+            let sunucu_adi = ortak.sunucu.lock().as_ref().map(|s| s.ad.clone()).unwrap_or_default();
+            let mut liste = vec![Uye { no: 0, ad: ad.to_string(), sus: ben_sus, sagir: ben_sagir, ping: None, susturuldu: false, avatar: benim_avatar, kanal: ortak.kanal.load(Ordering::Relaxed), yayinda: ortak.yayinda.load(Ordering::Relaxed), renk: ortak.renk.load(Ordering::Relaxed), sunucu_adi }];
             let mut nolar: Vec<&u16> = uzaklar.keys().collect();
             nolar.sort();
             for n in nolar {
                 let u = &uzaklar[n];
                 let avatar = if !crate::avatar::ozel_mi(u.avatar) || avatarlar.contains_key(&u.avatar) { u.avatar } else { 0 };
-                liste.push(Uye { no: *n, ad: u.ad.clone(), sus: u.sus, sagir: u.sagir, ping: u.ping, susturuldu: u.susturuldu, avatar, kanal: u.kanal, yayinda: u.yayinda });
+                liste.push(Uye { no: *n, ad: u.ad.clone(), sus: u.sus, sagir: u.sagir, ping: u.ping, susturuldu: u.susturuldu, avatar, kanal: u.kanal, yayinda: u.yayinda, renk: u.renk, sunucu_adi: String::new() });
             }
             let json = serde_json::to_vec(&liste).unwrap();
             for u in uzaklar.values() {
@@ -1227,9 +1372,13 @@ fn sunucu(ortak: &Arc<Ortak>, ag: &mut Ag, ad: &str, azami_kisi: usize, dur: &At
                         let isim = if isim.trim().is_empty() { format!("Misafir {n}") } else { isim };
                         // Kalıcı susturma çıkıp girince de sürer (kimlik ya da IP ile).
                         let susturuldu = susturulan.iter().any(|y| y.2 == id || y.3 == kimden.ip());
-                        ortak.durum.lock().yaz(format!("{isim} katıldı."));
+                        {
+                            let mut d = ortak.durum.lock();
+                            d.yaz(format!("{isim} katıldı."));
+                            katilma_satiri(&mut d, &isim, true);
+                        }
                         ortak.zil(true);
-                        uzaklar.insert(n, Uzak { id, adres: kimden, ad: isim, sus: false, sagir: false, son: Instant::now(), ping: None, gorulen: HashSet::new(), mesaj_zamanlari: VecDeque::new(), son_dosya: None, susturuldu, avatar: 0, kanal: 0, yayinda: false });
+                        uzaklar.insert(n, Uzak { id, adres: kimden, ad: isim, sus: false, sagir: false, son: Instant::now(), ping: None, gorulen: HashSet::new(), mesaj_zamanlari: VecDeque::new(), son_dosya: None, susturuldu, avatar: 0, kanal: 0, yayinda: false, renk: 0 });
                         delikler.retain(|(a, _)| a.ip() != kimden.ip());
                         uyeler_degisti = true;
                         // Yeni gelene son mesajları gönder (yeniden bağlanan zaten gördüklerini atlar).
@@ -1249,6 +1398,9 @@ fn sunucu(ortak: &Arc<Ortak>, ag: &mut Ag, ad: &str, azami_kisi: usize, dur: &At
                 let sira = u16::from_be_bytes([icerik[2], icerik[3]]);
                 let paket = ses_paketi(no, sira, &icerik[4..]);
                 let kanal = uzaklar[&no].kanal;
+                if kanal == KANAL_YOK {
+                    continue; // seste değil: sesi kimseye gitmez
+                }
                 for (n, u) in uzaklar.iter() {
                     if *n != no && !u.sagir && u.kanal == kanal {
                         ag.yolla(u.adres, SES, &paket);
@@ -1277,10 +1429,13 @@ fn sunucu(ortak: &Arc<Ortak>, ag: &mut Ag, ad: &str, azami_kisi: usize, dur: &At
                         u.avatar = u32_al(&icerik, 4);
                     }
                     if icerik.len() >= 9 {
-                        u.kanal = icerik[8].min(KANALLAR.len() as u8 - 1);
+                        u.kanal = if icerik[8] == KANAL_YOK { KANAL_YOK } else { icerik[8].min(KANALLAR.len() as u8 - 1) };
                     }
                     if icerik.len() >= 10 {
                         u.yayinda = icerik[9] != 0;
+                    }
+                    if icerik.len() >= 14 {
+                        u.renk = u32_al(&icerik, 10);
                     }
                     uyeler_degisti = true;
                 }
@@ -1522,7 +1677,7 @@ fn sunucu(ortak: &Arc<Ortak>, ag: &mut Ag, ad: &str, azami_kisi: usize, dur: &At
                 if let Some(no) = no_bul(&mut uzaklar, icerik.get(0..2), &mut guvenilir) {
                     let u = uzaklar.remove(&no).unwrap();
                     sahip_gitti(no, &mut dosya_kayit, &uzaklar, ag, ortak);
-                    ortak.durum.lock().yaz(format!("{} ayrıldı.", u.ad));
+                    { let mut d = ortak.durum.lock(); d.yaz(format!("{} ayrıldı.", u.ad)); katilma_satiri(&mut d, &u.ad, false); }
                     ortak.karistirici.lock().kaldir(no);
                     ortak.zil(false);
                     uyeler_degisti = true;
@@ -1583,7 +1738,8 @@ fn istemci(
         let av = ortak.avatar.lock().0.to_be_bytes();
         let kanal = ortak.kanal.load(Ordering::Relaxed);
         let yayin = ortak.yayinda.load(Ordering::Relaxed) as u8;
-        [a.sus as u8, a.sagir as u8, n[0], n[1], av[0], av[1], av[2], av[3], kanal, yayin]
+        let r = ortak.renk.load(Ordering::Relaxed).to_be_bytes();
+        [a.sus as u8, a.sagir as u8, n[0], n[1], av[0], av[1], av[2], av[3], kanal, yayin, r[0], r[1], r[2], r[3]]
     };
     let mut susturuldum = false;
     let mut pacer = Pacer::yeni(3_000_000.0);
@@ -1660,7 +1816,7 @@ fn istemci(
                     let Some(s) = sunucu else { continue };
                     match k {
                         Komut::Ses(p) => {
-                            if !susturuldum {
+                            if !susturuldum && ortak.kanal.load(Ordering::Relaxed) != KANAL_YOK {
                                 sira = sira.wrapping_add(1);
                                 ag.yolla(s, SES, &ses_paketi(benim_no, sira, &p));
                             }
@@ -1798,7 +1954,7 @@ fn istemci(
             None => {
                 if let Some(t) = aday_zamani {
                     if simdi.duration_since(t) > Duration::from_secs(20) {
-                        return Err(Hata::Koptu("Bağlantı kurulamadı. İnternet sağlayıcınız doğrudan bağlantıya izin vermiyor olabilir; ikiniz de Radmin VPN'e girip yeniden deneyin.".into()));
+                        return Err(Hata::Koptu("Bağlantı kurulamadı: iki tarafın ağı da doğrudan bağlantıya izin vermiyor. Odayı, ana ekranda \"kurucu için uygun ✅\" yazan arkadaşın kursun ya da ikiniz de Radmin VPN'e girin.".into()));
                     }
                     if simdi.duration_since(son_merhaba) > Duration::from_millis(200) {
                         son_merhaba = simdi;
@@ -1824,7 +1980,7 @@ fn istemci(
         if simdi.duration_since(son_stun) > Duration::from_secs(20) {
             son_stun = simdi;
             for s in stunlar.iter().take(1) {
-                let _ = ag.sok.send_to(&stun::istek(), s);
+                ag.ham(&stun::istek(), *s);
             }
         }
 
@@ -1844,7 +2000,8 @@ fn istemci(
                     son_sunucu = Instant::now();
                     let ilk = !*baglandi;
                     *baglandi = true;
-                    let yol = if kimden.ip().to_string().starts_with("26.") { " (Radmin üzerinden)" } else { "" };
+                    let yol = if kimden.ip().to_string().starts_with("26.") { " (Radmin üzerinden)" } else if kimden.is_ipv6() { " (IPv6 üzerinden)" } else { "" };
+                    *ortak.eski_denendi.lock() = None;
                     let mut d = ortak.durum.lock();
                     d.uyeler.clear(); // yeniden bağlanınca kendini "ayrıldı/katıldı" diye görmesin
                     d.asama = Asama::Odada;
@@ -1867,9 +2024,11 @@ fn istemci(
                     let gelenler: Vec<String> = if eski.is_empty() { Vec::new() } else { l.iter().filter(|u| !eski.contains(&u.no)).map(|u| u.ad.clone()).collect() };
                     for ad in &gidenler {
                         d.yaz(format!("{ad} ayrıldı."));
+                        katilma_satiri(&mut d, ad, false);
                     }
                     for ad in &gelenler {
                         d.yaz(format!("{ad} katıldı."));
+                        katilma_satiri(&mut d, ad, true);
                     }
                     susturuldum = l.iter().any(|u| u.no == benim_no && u.susturuldu);
                     // Henüz bizde olmayan özel avatarları kurucudan iste (5 saniyede bir).
@@ -1947,6 +2106,16 @@ fn istemci(
                 }
             }
             ANAHTAR => ortak.anahtar_iste.store(true, Ordering::Relaxed),
+            TASI if !icerik.is_empty() => {
+                let k = icerik[0];
+                let k = if k == KANAL_YOK { KANAL_YOK } else { k.min(KANALLAR.len() as u8 - 1) };
+                if ortak.kanal.swap(k, Ordering::Relaxed) != k {
+                    ortak.karistirici.lock().temizle();
+                    ortak.kanal_sesi();
+                    ortak.durum.lock().yaz(format!("Kurucu seni {} kanalına taşıdı.", KANALLAR.get(k as usize).copied().unwrap_or("ses dışı")));
+                }
+                ag.yolla(kimden, DURUM, &durum_paketi(benim_no));
+            }
             ARKADAS => {
                 if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&icerik) {
                     if let (Some(kod), Some(ad)) = (v["kod"].as_str(), v["ad"].as_str()) {
@@ -2206,6 +2375,27 @@ mod test {
     /// Kalıcı susturma, alt kanal ve avatar dağıtımı.
     #[test]
     #[ignore]
+    fn canli_tasi_ve_renk() {
+        let (h, _s, kod) = oda("Kurucu");
+        let (a, _ia) = katil(&kod, "Ali");
+        assert!(bekle(5, || h.durum.lock().uyeler.len() == 2));
+        let no_a = a.durum.lock().benim_no;
+        // İsim rengi kurucuya ulaşır; sunucu adı katılana ulaşır
+        a.renk.store(0x01ff0000, Ordering::Relaxed);
+        a.gonder(Komut::Durum { sus: false, sagir: false });
+        assert!(bekle(5, || h.durum.lock().uyeler.iter().any(|u| u.no == no_a && u.renk == 0x01ff0000)), "renk ulaşmadı");
+        // Kurucu taşır
+        h.gonder(Komut::Tasi(no_a, 2));
+        assert!(bekle(5, || a.kanal.load(Ordering::Relaxed) == 2), "taşınmadı");
+        assert!(bekle(5, || h.durum.lock().uyeler.iter().any(|u| u.no == no_a && u.kanal == 2)));
+        h.gonder(Komut::Tasi(no_a, KANAL_YOK));
+        assert!(bekle(5, || a.kanal.load(Ordering::Relaxed) == KANAL_YOK), "sesten çıkarılmadı");
+        assert!(bekle(5, || h.durum.lock().uyeler.iter().any(|u| u.no == no_a && u.kanal == KANAL_YOK)));
+        println!("renk, taşıma, sesten çıkarma tamam");
+    }
+
+    #[test]
+    #[ignore]
     fn canli_sustur_kanal_avatar() {
         let (h, _s, kod) = oda("Kurucu");
         let (a, _ia) = katil(&kod, "Ali");
@@ -2461,7 +2651,7 @@ mod test {
         // sohbet iki yönde
         c.gonder(Komut::Sohbet("merhaba sunucu".into()));
         h.gonder(Komut::Sohbet("hoş geldin".into()));
-        assert!(bekle(3, || h.durum.lock().sohbet.len() == 2 && c.durum.lock().sohbet.len() == 2), "sohbet ulaşmadı: {:?} / {:?}", h.durum.lock().sohbet, c.durum.lock().sohbet);
+        assert!(bekle(3, || h.durum.lock().sohbet.iter().filter(|m| m.no != crate::ortak::SISTEM_NO).count() == 2 && c.durum.lock().sohbet.iter().filter(|m| m.no != crate::ortak::SISTEM_NO).count() == 2), "sohbet ulaşmadı: {:?} / {:?}", h.durum.lock().sohbet, c.durum.lock().sohbet);
         // atma
         h.gonder(Komut::At(1));
         assert!(bekle(3, || matches!(&c.durum.lock().asama, Asama::Hata(m) if m.contains("attı"))), "atılma görülmedi: {:?}", c.durum.lock().asama);
@@ -2502,7 +2692,7 @@ mod test {
         let (h, _s, kod) = oda("Ev");
         let (c, _i) = katil(&kod, "Misafir");
         c.gonder(Komut::Sohbet("kopmadan önce".into()));
-        assert!(bekle(3, || h.durum.lock().sohbet.len() == 1));
+        assert!(bekle(3, || h.durum.lock().sohbet.iter().filter(|m| m.no != crate::ortak::SISTEM_NO).count() == 1));
         h.bozucu.lock().kesik = true;
         c.bozucu.lock().kesik = true;
         assert!(bekle(15, || matches!(c.durum.lock().asama, Asama::Baglaniyor(_))), "kopma fark edilmedi");
@@ -2513,8 +2703,8 @@ mod test {
         let t = Instant::now();
         assert!(bekle(60, || c.durum.lock().asama == Asama::Odada), "geri bağlanamadı: {:?}", c.durum.lock().gunluk);
         println!("geri bağlanma süresi: {:?}", t.elapsed());
-        assert!(bekle(5, || h.durum.lock().sohbet.len() == 2), "kopukken yazılan mesaj gitmedi");
-        assert_eq!(c.durum.lock().sohbet.len(), 2, "katılanda mesaj tekrarı/eksiği var");
+        assert!(bekle(5, || h.durum.lock().sohbet.iter().filter(|m| m.no != crate::ortak::SISTEM_NO).count() == 2), "kopukken yazılan mesaj gitmedi");
+        assert_eq!(c.durum.lock().sohbet.iter().filter(|m| m.no != crate::ortak::SISTEM_NO).count(), 2, "katılanda mesaj tekrarı/eksiği var");
         for s in c.durum.lock().gunluk.iter() {
             println!("istemci: {s}");
         }
@@ -2565,4 +2755,10 @@ mod test {
         }
         assert!(bekle(5, || h.durum.lock().okunmamis == tur), "sohbet eksik: {} / {tur}", h.durum.lock().okunmamis);
     }
+}
+
+/// Sohbete "X katıldı / ayrıldı" satırı (yalnızca bu ekranda; kaydedilmez, okunmamış sayılmaz).
+fn katilma_satiri(d: &mut crate::ortak::Durum, ad: &str, girdi: bool) {
+    let simdi = crate::gecmis::tarih_saat();
+    d.sohbet.push_back(Mesaj { no: crate::ortak::SISTEM_NO, ad: ad.to_string(), metin: if girdi { "katıldı" } else { "ayrıldı" }.into(), saat: simdi.get(11..16).unwrap_or("").to_string(), dosya: None, tarih: simdi.get(..10).unwrap_or("").to_string(), ses: None });
 }

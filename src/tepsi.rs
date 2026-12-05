@@ -53,7 +53,7 @@ fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-fn yeniden_ciz() {
+pub fn yeniden_ciz() {
     if let Some(c) = CTX.get() {
         c.request_repaint();
     }
@@ -310,6 +310,11 @@ pub fn saydam_yap(baslik: &str) {
 
 pub static KISAYOL_SUS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 pub static KISAYOL_SAGIR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Ctrl+V basılı mı (egui, panoda yazı yoksa Ctrl+V'yi uygulamaya iletmiyor).
+pub fn ctrl_v_basili() -> bool {
+    basili(0x11) && basili(0x56)
+}
 
 fn basili(vk: i32) -> bool {
     unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) as u16 & 0x8000 != 0 }

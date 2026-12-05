@@ -39,6 +39,14 @@ pub struct Ayarlar {
     pub sagir_kisayol: u32,
     /// 0: sol üst, 1: sağ üst, 2: sol orta, 3: sağ orta
     pub kenar_konum: u8,
+    /// İsim rengi (0: varsayılan, diğer: 0x01RRGGBB).
+    pub isim_renk: u32,
+    /// Oyun içi kenar listesinin büyüklüğü (1.0 = normal).
+    pub kenar_olcek: f32,
+    /// Odaya girince Genel kanalına katıl (kapalıysa seste olmadan girer).
+    pub sese_katil: bool,
+    /// Program kapanmadan önce bulunduğum oda: güncelleme/yeniden başlatmada otomatik geri dönmek için.
+    pub devam: Option<Devam>,
     /// 0: baş harf, 1..=16 hazır, diğer: özel resim (avatar.bin).
     pub avatar: u32,
     /// Katılma, susturma, kanal sesleri.
@@ -78,6 +86,10 @@ impl Default for Ayarlar {
             sus_kisayol: 0,
             sagir_kisayol: 0,
             kenar_konum: 0,
+            isim_renk: 0,
+            kenar_olcek: 1.0,
+            sese_katil: true,
+            devam: None,
             avatar: 0,
             efektler: true,
             bit_hizi: 40,
@@ -131,4 +143,14 @@ pub const TUSLAR: &[(i32, &str)] = &[
 
 pub fn tus_adi(k: i32) -> &'static str {
     TUSLAR.iter().find(|(v, _)| *v == k).map(|(_, a)| *a).unwrap_or("?")
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Devam {
+    /// Kurucuysam sunucunun kimliği (yoksa katılımcıyım).
+    pub sunucu_id: Option<String>,
+    pub kod: String,
+    pub kanal: u8,
+    /// Son görülme (unix sn): yalnızca kısa süre önce kapandıysa geri dönülür.
+    pub zaman: u64,
 }

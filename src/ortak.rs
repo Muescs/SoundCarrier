@@ -17,6 +17,8 @@ pub const SISTEM_NO: u16 = 0xFFFD;
 pub const SILME_NO: u16 = 0xFFFC;
 /// Odadaki ses kanalları. Ses yalnızca aynı kanaldakilere gider; yazılı sohbet ortaktır.
 pub const KANALLAR: [&str; 6] = ["Genel", "Oyun 1", "Oyun 2", "Sohbet", "Müzik", "AFK"];
+/// Sunucudayım ama hiçbir ses kanalında değilim (ses gitmez, gelmez).
+pub const KANAL_YOK: u8 = 255;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Rol {
@@ -52,6 +54,12 @@ pub struct Uye {
     /// Ekran paylaşıyor.
     #[serde(default)]
     pub yayinda: bool,
+    /// Seçilen isim rengi (0: varsayılan, diğer: 0x01RRGGBB).
+    #[serde(default)]
+    pub renk: u32,
+    /// Yalnızca kurucunun kaydında: sunucunun adı.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sunucu_adi: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -164,6 +172,8 @@ pub enum Komut {
     YasakKaldir(u32),
     /// Kurucu: kişiyi kalıcı sustur (true) ya da susturmayı kaldır (false).
     Sustur(u16, bool),
+    /// Kurucu: kişiyi başka ses kanalına taşı (KANAL_YOK: sesten çıkar).
+    Tasi(u16, u8),
     SusturKaldir(u32),
     /// Kurucu: sohbet geçmişini herkesten ve kendi kaydından sil.
     SohbetSil,
@@ -240,8 +250,11 @@ impl Konusan {
         let simdi = Instant::now();
         if let Some(t) = self.son_gelis {
             let ara = simdi.duration_since(t).as_secs_f32() * 1000.0;
-            let sapma = (ara - 20.0).abs().min(500.0);
-            self.titreme_ms += (sapma - self.titreme_ms) * if sapma > self.titreme_ms { 0.1 } else { 0.01 };
+            // Konuşma arası sessizlik titreme değildir: yalnızca konuşma içindeki aralıklar ölçülür.
+            if ara < 200.0 {
+                let sapma = (ara - 20.0).abs();
+                self.titreme_ms += (sapma - self.titreme_ms) * if sapma > self.titreme_ms { 0.1 } else { 0.01 };
+            }
         }
         self.son_gelis = Some(simdi);
         let g = self.genislet(sira);
@@ -276,13 +289,17 @@ impl Konusan {
             ISTATISTIK.normal.fetch_add(1, Ordering::Relaxed);
             self.bos_kare = 0;
         } else if self.paketler.is_empty() {
-            // Tampon boş: konuşma bitti ya da paketler gecikti. 3 kare tahmin, sonra yeniden tamponla.
+            // Tampon boş: konuşma bitti ya da paketler gecikti. 2 kare tahmin, yumuşakça sıfıra inerek
+            // (yarıda kesilen sesin tahmini "brrt" diye patlamasın), sonra çözücü sıfırlanıp yeniden tamponlanır.
             self.bos_kare += 1;
-            if self.bos_kare > 3 {
+            if self.bos_kare > 2 {
                 self.basladi = false;
+                self.cozucu = Cozucu::yeni();
                 return false;
             }
-            self.cikti.extend(self.cozucu.coz(None, false).iter().map(|x| x * 0.7));
+            // Tahmin (PLC) burada kullanılmaz: konuşma sonunda Opus'un tahmini asıl sesten yüksek bir patlama üretiyor
+            // (ölçüldü: 0,5'lik sesten sonra 0,78). Sessizlik çalınır; paket geç geldiyse kısa bir boşluk olur.
+            self.cikti.extend(std::iter::repeat_n(0.0, crate::ses::KARE));
             ISTATISTIK.bos.fetch_add(1, Ordering::Relaxed);
         } else if let Some(v) = self.paketler.get(&(self.sonraki + 1)) {
             let v = v.clone();
@@ -389,6 +406,8 @@ pub struct Ortak {
     pub sessiz_kapat: AtomicBool,
     /// Ekran paylaşıyorum.
     pub yayinda: AtomicBool,
+    /// İsim rengi (0: varsayılan, diğer: 0x01RRGGBB).
+    pub renk: std::sync::atomic::AtomicU32,
     /// Bir izleyici tam kare (anahtar kare) istedi.
     pub anahtar_iste: AtomicBool,
     /// Yayın sırasında çalınan sesin kopyası (sistem sesinden arkadaş seslerini çıkarmak için).
@@ -408,6 +427,8 @@ pub struct Ortak {
     pub calan_sesli: AtomicU32,
     /// Denenmiş son kurucu duyurusu (aynı eski duyuruyla tekrar tekrar gönderim yapılmasın).
     pub son_duyuru: Mutex<Option<u64>>,
+    /// Yeniden bağlanırken eski duyuru bir kez denendi mi (kopan biz miydik, kurucu mu?).
+    pub eski_denendi: Mutex<Option<u64>>,
     pub bozucu: Mutex<Bozucu>,
 }
 
@@ -456,6 +477,7 @@ impl Ortak {
             efektler: AtomicBool::new(true),
             sessiz_kapat: AtomicBool::new(false),
             yayinda: AtomicBool::new(false),
+            renk: std::sync::atomic::AtomicU32::new(0),
             anahtar_iste: AtomicBool::new(false),
             calinan_yayin: Mutex::new(VecDeque::new()),
             izleyici: Mutex::new(None),
@@ -466,6 +488,7 @@ impl Ortak {
             kayit: Mutex::new(None),
             calan_sesli: AtomicU32::new(0),
             son_duyuru: Mutex::new(None),
+            eski_denendi: Mutex::new(None),
             sifir_sinyal: AtomicBool::new(false),
             bozucu: Mutex::new(Bozucu::default()),
         }
@@ -589,5 +612,60 @@ impl Ortak {
             self.tik(!s);
         }
         self.gonder(Komut::Durum { sus: s, sagir: g });
+    }
+}
+
+#[cfg(test)]
+mod patlama_olcum {
+    use super::*;
+    use crate::ses::{Kodlayici, KARE};
+
+    /// Konuşma–sessizlik–konuşma: alıcıdan çıkan seste en büyük ani sıçrama ve sessizlikteki artık ses.
+    fn olc(yumusak: bool) -> (f32, f32) {
+        let mut k = Kodlayici::yeni();
+        let mut alici = Konusan::yeni();
+        let mut sira: u16 = 0;
+        let mut cikti: Vec<f32> = Vec::new();
+        let mut faz = 0.37f32;
+        for parca in 0..3 {
+            // 300 ms konuşma (dalganın ortasından başlar, ortasında biter)
+            let n = 15;
+            for f in 0..n {
+                let mut kare: Vec<f32> = (0..KARE).map(|_| { faz += 220.0 / 48000.0 * std::f32::consts::TAU; faz.sin() * 0.5 }).collect();
+                if yumusak && f == 0 {
+                    for (i, x) in kare.iter_mut().take(240).enumerate() { *x *= i as f32 / 240.0; }
+                }
+                if yumusak && f == n - 1 {
+                    let m = kare.len() as f32;
+                    for (i, x) in kare.iter_mut().enumerate() { *x *= 1.0 - i as f32 / m; }
+                }
+                let p = k.kodla(&kare).unwrap();
+                alici.paket(sira, p);
+                sira = sira.wrapping_add(1);
+                for _ in 0..KARE { if let Some(x) = alici.ornek() { cikti.push(x) } }
+            }
+            if yumusak {
+                let p = k.kodla(&vec![0.0; KARE]).unwrap();
+                alici.paket(sira, p);
+                sira = sira.wrapping_add(1);
+            }
+            // 400 ms sessizlik: paket yok, alıcı çalmaya devam eder
+            for _ in 0..20 * KARE { cikti.push(alici.ornek().unwrap_or(0.0)); }
+            let _ = parca;
+        }
+        let (yer, sicrama) = cikti.windows(2).map(|w| (w[1] - w[0]).abs()).enumerate().fold((0, 0.0f32), |a, (i, x)| if x > a.1 { (i, x) } else { a });
+        println!("  en büyük sıçrama {:.0} ms'de: {:?}", yer as f32 / 48.0, &cikti[yer.saturating_sub(3)..yer + 4].iter().map(|x| (x * 1000.0).round() / 1000.0).collect::<Vec<_>>());
+        // sessizliğin son 300 ms'sindeki en yüksek artık ses
+        let artik = cikti.iter().rev().take(9600).map(|x| x.abs()).fold(0.0, f32::max);
+        (sicrama, artik)
+    }
+
+    #[test]
+    fn patlama_olc() {
+        let (s0, a0) = olc(false);
+        let (s1, a1) = olc(true);
+        println!("yumuşatmasız: en büyük sıçrama {s0:.3}, sessizlikte artık {a0:.3}");
+        println!("yumuşatmalı : en büyük sıçrama {s1:.3}, sessizlikte artık {a1:.3}");
+        assert!(a1 < 0.01, "sessizlikte ses kalıyor");
     }
 }

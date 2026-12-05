@@ -19,7 +19,7 @@ mod nat;
 
 use ayar::Ayarlar;
 use eframe::egui::{self, vec2, Align2, Color32, FontId, RichText, Sense, Stroke};
-use ortak::{Asama, CanliAyar, Ortak, Rol, KANALLAR};
+use ortak::{Asama, CanliAyar, Ortak, Rol, KANALLAR, KANAL_YOK};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -128,6 +128,11 @@ struct Uygulama {
     /// Avatar kareleri (değer -> (doku, süre ms)).
     avatar_dokulari: HashMap<u32, Vec<(egui::TextureHandle, u32)>>,
     avatar_hata: Option<String>,
+    /// Profil resmi kırpma ekranı (dosya seçilince açılır).
+    kirpici: Option<Kirpici>,
+    ctrl_v_onceki: bool,
+    devam_zaman: Instant,
+    sohbet_renkleri: HashMap<(u16, String), Color32>,
     ark: Arc<arkadas::Yonetici>,
     ark_acik: bool,
     ark_kod_giris: String,
@@ -247,6 +252,10 @@ impl Uygulama {
             oda_ayar_acik: false,
             avatar_dokulari: HashMap::new(),
             avatar_hata: None,
+            kirpici: None,
+            ctrl_v_onceki: false,
+            devam_zaman: Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now),
+            sohbet_renkleri: HashMap::new(),
             ark,
             ark_acik: false,
             ark_kod_giris: String::new(),
@@ -283,6 +292,7 @@ impl Uygulama {
             ind_liste: None,
             ayni_kod: None,
         };
+        u.ortak.renk.store(u.ayar.isim_renk, Ordering::Relaxed);
         // Kayıtlı avatar
         if avatar::ozel_mi(u.ayar.avatar) {
             if let Some(b) = avatar::kayitli().filter(|b| avatar::ozet(b) == u.ayar.avatar) {
@@ -307,8 +317,48 @@ impl Uygulama {
             u.ayar.ad = std::env::var("SC_AD").unwrap_or_else(|_| "Deneme".into());
             u.kod_giris = std::env::var("SC_KOD").unwrap_or_default();
             u.baslat(if t == "sunucu" { Rol::Sunucu } else { Rol::Istemci });
+        } else if let Some(d) = u.ayar.devam.clone().filter(|d| arkadas::simdi().saturating_sub(d.zaman) < 600) {
+            // Program odadayken kapandı (güncelleme, çökme): aynı odaya, aynı kanala geri dön.
+            // Kendi sunucum mu? (kimlikle ya da oda koduyla bulunur)
+            let benim = d.sunucu_id.clone().filter(|id| u.sunucular.bul(id).is_some()).or_else(|| u.sunucular.sunucular.iter().find(|s| s.kod == d.kod).map(|s| s.id.clone()));
+            match benim {
+                Some(id) => {
+                    let paylas = u.sunucular.bul(&id).map(|s| s.paylas).unwrap_or(false);
+                    u.sunucuyu_ac(&id, paylas, false);
+                }
+                None if d.sunucu_id.is_none() => {
+                    u.kod_giris = d.kod.clone();
+                    u.baslat(Rol::Istemci);
+                }
+                None => {}
+            }
+            if u.oturum.is_some() {
+                u.ortak.kanal.store(d.kanal, Ordering::Relaxed);
+                u.ortak.durum.lock().yaz("Program yeniden başladı: odaya geri dönülüyor.");
+            }
         }
         u
+    }
+
+    /// Odadayken nerede olduğumu arada bir kaydet (yeniden başlatınca geri dönebilmek için).
+    fn devam_kaydet(&mut self) {
+        if self.devam_zaman.elapsed() < Duration::from_secs(20) {
+            return;
+        }
+        self.devam_zaman = Instant::now();
+        let (kod, rol, odada) = {
+            let d = self.ortak.durum.lock();
+            (d.kod.clone(), d.rol, matches!(d.asama, Asama::Odada))
+        };
+        if self.oturum.is_none() || !odada || kod.is_empty() {
+            return;
+        }
+        let sunucu_id = if rol == Some(Rol::Sunucu) { self.ortak.sunucu.lock().as_ref().map(|s| s.id.clone()) } else { None };
+        if rol == Some(Rol::Sunucu) && sunucu_id.is_none() {
+            return; // geçici arama odası: geri açılmaz
+        }
+        self.ayar.devam = Some(ayar::Devam { sunucu_id, kod, kanal: self.ortak.kanal.load(Ordering::Relaxed), zaman: arkadas::simdi() });
+        self.ayar.kaydet();
     }
 
     fn sesi_yeniden_baslat(&mut self) {
@@ -368,11 +418,14 @@ impl Uygulama {
         self.ortak.ip_gizle.store(std::env::var("SC_IP_GIZLE").map(|v| v == "1").unwrap_or(self.ayar.ip_gizle), Ordering::Relaxed);
         let kayit = self.ayar.sohbet_kaydet && !self.ayar.kayit_kapali.contains(&gecmis::oda_kimligi(&kod));
         self.ortak.sohbet_kaydet.store(kayit, Ordering::Relaxed);
-        self.ortak.kanal.store(0, Ordering::Relaxed);
+        self.ortak.kanal.store(if self.ayar.sese_katil { 0 } else { KANAL_YOK }, Ordering::Relaxed);
         self.oturum = Some(ag::baslat(self.ortak.clone(), rol, kod, ad, self.ayar.azami_kisi));
     }
 
     fn ayril(&mut self) {
+        if self.ayar.devam.take().is_some() {
+            self.ayar.kaydet();
+        }
         self.yayin = None;
         *self.ortak.izleyici.lock() = None;
         self.izleme_doku = None;
@@ -423,6 +476,70 @@ fn nat_rozeti(ui: &mut egui::Ui) {
             );
         }
         _ => {}
+    }
+}
+
+/// Kanal adı (sesten ayrılmışsa "Seste değil").
+fn kanal_adi(k: u8) -> String {
+    match KANALLAR.get(k as usize) {
+        Some(a) => format!("🔊 {a}"),
+        None => "📴 Seste değil".into(),
+    }
+}
+
+/// Seçilen isim rengi (0: varsayılan).
+fn isim_rengi(renk: u32) -> Option<Color32> {
+    (renk >> 24 == 1).then(|| Color32::from_rgb((renk >> 16) as u8, (renk >> 8) as u8, renk as u8))
+}
+
+const ISIM_RENKLERI: [[u8; 3]; 12] = [
+    [239, 68, 68], [249, 115, 22], [234, 179, 8], [132, 204, 22], [34, 197, 94], [20, 184, 166],
+    [6, 182, 212], [59, 130, 246], [139, 92, 246], [217, 70, 239], [236, 72, 153], [250, 250, 250],
+];
+
+/// Sunucunun görünen adı: verilmişse o, yoksa "<kurucu> sunucusu".
+fn sunucu_gorunen_adi(uyeler: &[ortak::Uye]) -> String {
+    match uyeler.iter().find(|u| u.no == 0) {
+        Some(k) if !k.sunucu_adi.trim().is_empty() => k.sunucu_adi.clone(),
+        Some(k) => format!("{} sunucusu", k.ad),
+        None => "Sunucu".into(),
+    }
+}
+
+/// Saydam kenar listesi için gölgeli yazı (zemin kutusu olmadan her oyunda okunur).
+fn golgeli_yazi(ui: &mut egui::Ui, metin: &str, boyut: f32, renk: Color32) {
+    let galeri = ui.painter().layout_no_wrap(metin.to_string(), FontId::proportional(boyut), renk);
+    let (r, _) = ui.allocate_exact_size(galeri.size() + vec2(3.0, 3.0), Sense::hover());
+    let golge = Color32::from_rgb(14, 14, 17);
+    let k = (boyut / 14.0).max(1.0);
+    for d in [vec2(-1.0, -1.0), vec2(0.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 0.0), vec2(1.0, 0.0), vec2(-1.0, 1.0), vec2(0.0, 1.0), vec2(1.0, 1.0), vec2(1.5, 1.5)] {
+        let d = d * k;
+        ui.painter().text(r.min + vec2(1.0, 1.0) + d, Align2::LEFT_TOP, metin, FontId::proportional(boyut), golge);
+    }
+    ui.painter().galley(r.min + vec2(1.0, 1.0), galeri, renk);
+}
+
+/// Bu bilgisayar oda kurmaya ne kadar uygun (NAT testi sonucu).
+fn kurucu_uygunlugu(ui: &mut egui::Ui) {
+    let r = nat::rapor();
+    if !r.olculdu {
+        ui.label(RichText::new("⏳ Ağ test ediliyor…").size(12.5).color(soluk()));
+        return;
+    }
+    let (yazi, renk, aciklama) = if r.upnp == Some(true) {
+        ("✅ Modemin port açmayı destekliyor", YESIL, "Odayı sen kurunca port otomatik açılır (oda kapanınca kapanır): arkadaşların hangi ağda olursa olsun doğrudan bağlanabilir.")
+    } else if r.ipv6 {
+        ("✅ Bu bilgisayar kurucu için çok uygun (IPv6)", YESIL, "IPv6 bağlantın var: IPv6'sı olan arkadaşların NAT'a takılmadan bağlanır. IPv6'sı olmayanlar için normal yol denenir.")
+    } else if r.simetrik == Some(false) {
+        ("✅ Bu bilgisayar kurucu için uygun", YESIL, "Ağın delik açmaya uygun: ev internetlerinden ve çoğu mobil hattan bağlanılabilir. Arkadaşının ağı çok kısıtlıysa (yurt, şirket) odayı \"port açmayı destekliyor\" yazan biri kursun.")
+    } else if r.simetrik == Some(true) {
+        ("⚠ Ağın kısıtlı (simetrik NAT)", SARI, "Senin kurduğun odaya bazı arkadaşların bağlanamayabilir. Mümkünse odayı ekranında ✅ yazan bir arkadaşın kursun; sen onun odasına rahatça katılırsın.")
+    } else {
+        ("Ağ testi tamamlanamadı", soluk(), "STUN sunucularına ulaşılamadı; internet bağlantını kontrol et.")
+    };
+    ui.label(RichText::new(yazi).size(12.5).color(renk).strong()).on_hover_text(aciklama);
+    if r.upnp == Some(true) || r.ipv6 {
+        ui.label(RichText::new("İnternet hızın iyiyse, herkesin doğrudan bağlanabilmesi için odayı senin açmanı öneririz.").size(12.0).color(YESIL));
     }
 }
 
@@ -488,7 +605,7 @@ fn bas_harf(ad: &str) -> String {
 fn seviye_cubugu(ui: &mut egui::Ui, db: f32, esik: &mut f32, genislik: f32) -> bool {
     let (r, cevap) = ui.allocate_exact_size(vec2(genislik, 14.0), Sense::click_and_drag());
     let p = ui.painter();
-    let oran = |d: f32| ((d + 70.0) / 60.0).clamp(0.0, 1.0);
+    let oran = |d: f32| ((d + 95.0) / 90.0).clamp(0.0, 1.0);
     p.rect_filled(r, 7.0, giris_zemin());
     let dolu = egui::Rect::from_min_size(r.min, vec2(r.width() * oran(db), r.height()));
     p.rect_filled(dolu, 7.0, if db > *esik { YESIL } else { sec((90, 96, 110), (170, 176, 188)) });
@@ -497,7 +614,7 @@ fn seviye_cubugu(ui: &mut egui::Ui, db: f32, esik: &mut f32, genislik: f32) -> b
     let mut degisti = false;
     if let Some(pos) = cevap.interact_pointer_pos() {
         if cevap.dragged() || cevap.clicked() {
-            *esik = (((pos.x - r.left()) / r.width()) * 60.0 - 70.0).clamp(-70.0, -10.0);
+            *esik = (((pos.x - r.left()) / r.width()) * 90.0 - 95.0).clamp(-95.0, -5.0);
             degisti = true;
         }
     }
@@ -570,11 +687,25 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
 ⚠ 50'nin altında: doğrudan mesajlaşma kapalı, yalnızca arama ve katılma çalışır." } else { "" }
                 ));
                 let ark_yazi = if rozet > 0 { format!("👥 Arkadaşlar ({rozet})") } else { "👥 Arkadaşlar".to_string() };
-                if ui.add(egui::Button::new(RichText::new(ark_yazi).size(14.0).color(if rozet > 0 { KIRMIZI } else { yazi() })).corner_radius(8.0)).clicked() {
+                if ui.add(egui::Button::new({
+                    let t = RichText::new(ark_yazi).size(14.0);
+                    if rozet > 0 { t.color(KIRMIZI) } else { t }
+                }).corner_radius(8.0)).clicked() {
                     self.ark_acik = !self.ark_acik;
                 }
                 let ad = if self.ayar.ad.trim().is_empty() { "Profil".to_string() } else { self.ayar.ad.clone() };
-                if ui.add(egui::Button::new(RichText::new(format!("👤 {ad}")).size(14.0)).corner_radius(8.0)).on_hover_text("Profil: kullanıcı adı").clicked() {
+                let mut t = RichText::new(&ad).size(14.0);
+                if let Some(c) = isim_rengi(self.ayar.isim_renk) {
+                    t = t.color(c).strong();
+                }
+                if ui.add(egui::Button::new(t).corner_radius(8.0)).on_hover_text("Profil: ad, isim rengi, profil resmi").clicked() {
+                    self.profil_acik = !self.profil_acik;
+                }
+                // Profil resmi (GIF ise konuşurken oynar)
+                let (r, c) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                let konusuyor = self.ortak.konusuyor.load(Ordering::Relaxed) || c.hovered();
+                self.avatar_ciz(ui, r.center(), 13.0, &ad, self.ayar.avatar, konusuyor);
+                if c.clicked() {
                     self.profil_acik = !self.profil_acik;
                 }
                 let d = self.ortak.durum.lock();
@@ -632,6 +763,7 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
                     ui.set_width(ui.available_width());
                     ui.label(RichText::new("⚠ Bağlanan kişiler senin IP adresini görebilir, sen de onlarınkini görebilirsin. Kurucu dışındaki kullanıcılar birbirinin IP adresini göremez.").size(12.5).color(sari_kutu().1));
                 });
+                kurucu_uygunlugu(ui);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("En fazla").color(soluk()));
                     ui.add(egui::DragValue::new(&mut self.ayar.azami_kisi).range(2..=32).suffix(" kişi"));
@@ -1087,12 +1219,15 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
                     self.kopyalandi = Some(Instant::now());
                 }
             });
+            ui.label(RichText::new(sunucu_gorunen_adi(&uyeler)).size(16.0).strong());
             ui.horizontal(|ui| {
                 if rol == Some(Rol::Sunucu) {
                     ui.label(RichText::new("👑 Sunucu sensin").color(SARI));
-                    ui.label(RichText::new(format!("· {} / {} kişi", uyeler.len(), self.ayar.azami_kisi)).color(soluk()));
+                    let r = ui.label(RichText::new(format!("· {} / {} kişi", uyeler.len(), self.ayar.azami_kisi)).color(soluk()));
+                    self.katilimci_listesi(r, &uyeler, benim_no);
                 } else {
-                    ui.label(RichText::new(format!("{} kişi", uyeler.len())).color(soluk()));
+                    let r = ui.label(RichText::new(format!("{} kişi", uyeler.len())).color(soluk()));
+                    self.katilimci_listesi(r, &uyeler, benim_no);
                     if let Some(p) = ping {
                         let renk = if p < 80 { YESIL } else if p < 160 { SARI } else { KIRMIZI };
                         ui.label(RichText::new(format!("· 📶 {p} ms")).color(renk));
@@ -1157,11 +1292,20 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
                                     ui.painter().circle_stroke(r.center(), 11.0, Stroke::new(2.0f32, YESIL));
                                 }
                                 self.avatar_ciz(ui, r.center(), 9.0, &u.ad, u.avatar, konusuyor);
-                                let mut t = RichText::new(kisalt(&u.ad, 13)).size(13.0);
+                                let ad = if u.no == 0 { format!("👑 {}", kisalt(&u.ad, 12)) } else { kisalt(&u.ad, 13) };
+                                let mut t = RichText::new(ad).size(13.0);
+                                if let Some(r) = isim_rengi(u.renk) {
+                                    t = t.color(r);
+                                }
                                 if ben {
                                     t = t.strong();
                                 }
-                                ui.label(t);
+                                let etiket = ui.add(egui::Label::new(t).sense(Sense::click()));
+                                if rol == Some(Rol::Sunucu) && !ben {
+                                    let ad = u.ad.clone();
+                                    let no = u.no;
+                                    etiket.on_hover_text("Sağ tık: başka kanala taşı").context_menu(|ui| self.tasi_menusu(ui, no, &ad, i));
+                                }
                                 if u.yayinda {
                                     ui.label(RichText::new("CANLI").size(9.5).strong().color(Color32::WHITE).background_color(KIRMIZI)).on_hover_text("Ekran paylaşıyor");
                                 }
@@ -1175,10 +1319,51 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
                             });
                         }
                     }
+                    ui.add_space(8.0);
+                    let disarda: Vec<ortak::Uye> = uyeler.iter().filter(|u| kanal_of(u) == KANAL_YOK).cloned().collect();
+                    if !disarda.is_empty() {
+                        ui.label(RichText::new("SESTE DEĞİL").size(11.5).strong().color(soluk()));
+                        for u in &disarda {
+                            ui.horizontal(|ui| {
+                                ui.add_space(12.0);
+                                let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+                                self.avatar_ciz(ui, r.center(), 9.0, &u.ad, u.avatar, false);
+                                let ad = if u.no == 0 { format!("👑 {}", kisalt(&u.ad, 12)) } else { kisalt(&u.ad, 13) };
+                                let t = RichText::new(ad).size(13.0).color(isim_rengi(u.renk).unwrap_or(soluk()).gamma_multiply(0.8));
+                                let etiket = ui.add(egui::Label::new(t).sense(Sense::click()));
+                                if rol == Some(Rol::Sunucu) && u.no != benim_no {
+                                    let ad = u.ad.clone();
+                                    let no = u.no;
+                                    etiket.context_menu(|ui| self.tasi_menusu(ui, no, &ad, KANAL_YOK));
+                                }
+                            });
+                        }
+                        ui.add_space(6.0);
+                    }
+                    if benim_kanal == KANAL_YOK {
+                        ui.label(RichText::new("Sesten ayrıldın. Bir kanala tıklayarak sese katıl.").size(12.0).color(soluk()));
+                    } else if ui.add(egui::Button::new(RichText::new("📴 Sesten ayrıl").size(13.0)).fill(kart2()).min_size(vec2(170.0, 26.0)).corner_radius(6.0)).on_hover_text("Sunucuda kalırsın, sohbeti görürsün ama sesli kanalda olmazsın: kimse seni duymaz, sen de kimseyi duymazsın.").clicked() {
+                        self.kanal_degistir(KANAL_YOK);
+                    }
                 }));
             });
             ui.vertical(|ui| {
-                ui.label(RichText::new(format!("🔊 {}", KANALLAR[benim_kanal as usize])).size(17.0).strong());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(kanal_adi(benim_kanal)).size(17.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.ayar.kenar_listesi {
+                            let r = ui.add(egui::Slider::new(&mut self.ayar.kenar_olcek, 0.6..=2.5).show_value(false)).on_hover_text("Oyun içi kenar listesinin büyüklüğü");
+                            if r.drag_stopped() {
+                                self.ayar.kaydet();
+                            }
+                        }
+                        let mut acik = self.ayar.kenar_listesi;
+                        if ui.checkbox(&mut acik, "Oyun içi liste").changed() {
+                            self.ayar.kenar_listesi = acik;
+                            self.ayar.kaydet();
+                        }
+                    });
+                });
                 if benim_kanal != 0 && !self.ayar.kanal_notu_kapali && bilgi_notu(ui, "Alt kanallarda da ses kurucunun bilgisayarı üzerinden geçer; kurucunun seni duyma ihtimali vardır.") {
                     self.ayar.kanal_notu_kapali = true;
                     self.ayar.kaydet();
@@ -1255,15 +1440,18 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
             let d = self.ortak.durum.lock();
             (d.uyeler.clone(), d.benim_no, d.konusma.clone(), matches!(d.asama, Asama::Odada))
         };
-        if !odada {
-            return;
-        }
         let benim_kanal = self.ortak.kanal.load(Ordering::Relaxed);
-        let kisiler: Vec<ortak::Uye> = uyeler.into_iter().filter(|u| if u.no == benim_no { true } else { u.kanal == benim_kanal }).collect();
+        if !odada || benim_kanal == KANAL_YOK {
+            return; // seste değilken kenar listesi gösterilmez
+        }
+        let uyeler_tum = uyeler.clone();
+        let mut kisiler: Vec<ortak::Uye> = uyeler.into_iter().filter(|u| if u.no == benim_no { true } else { u.kanal == benim_kanal }).collect();
+        kisiler.sort_by_key(|u| u.no != 0); // sunucu sahibi en üstte
         let ben_konusuyor = self.ortak.konusuyor.load(Ordering::Relaxed);
-        let h = 30.0 + kisiler.len() as f32 * 30.0;
+        let o = self.ayar.kenar_olcek.clamp(0.6, 2.5);
+        let h = (32.0 + kisiler.len() as f32 * 30.0) * o;
         let ekran = ctx.input(|i| i.viewport().monitor_size).unwrap_or(vec2(1920.0, 1080.0));
-        let w = 210.0;
+        let w = 230.0 * o;
         let konum = match self.ayar.kenar_konum {
             1 => egui::pos2(ekran.x - w - 8.0, 8.0),
             2 => egui::pos2(8.0, (ekran.y - h) / 2.0),
@@ -1281,33 +1469,73 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
             .with_resizable(false)
             .with_position(konum)
             .with_inner_size([w, h]);
-        let kanal_adi = KANALLAR[benim_kanal as usize];
+        let kanal_adi = kanal_adi(benim_kanal);
+        let baslik = if benim_kanal == 0 { sunucu_gorunen_adi(&uyeler_tum) } else { format!("{} · {}", sunucu_gorunen_adi(&uyeler_tum), kanal_adi.trim_start_matches("🔊 ")) };
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("kenar_listesi"), kurulum, |ctx, _| {
             // Tam siyah = görünmez (Windows renk anahtarı); yazıların zemini koyu gri.
             tepsi::saydam_yap("SoundCarrier · kenar");
             egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::BLACK)).show(ctx, |ui| {
-                egui::Frame::new().fill(Color32::BLACK).inner_margin(6.0).show(ui, |ui| {
-                    ui.set_width(w - 12.0);
-                    ui.label(RichText::new(format!(" 🔊 {kanal_adi} ")).size(12.0).strong().background_color(Color32::from_rgb(24, 25, 30)).color(Color32::from_gray(210)));
+                egui::Frame::new().fill(Color32::BLACK).inner_margin(6.0 * o).show(ui, |ui| {
+                    ui.set_width(w - 12.0 * o);
+                    ui.spacing_mut().item_spacing = vec2(5.0 * o, 4.0 * o);
+                    golgeli_yazi(ui, &kisalt(&baslik, 26), 13.0 * o, Color32::from_gray(235));
+                    // Renk anahtarında yumuşak kenar olmaz: kenarlar koyu bir halkaya karışsın ki tırtıklı görünmesin.
+                    let koyu = Color32::from_rgb(16, 16, 19);
                     for u in &kisiler {
                         let konusuyor = if u.no == benim_no { ben_konusuyor } else { konusma.get(&u.no).is_some_and(|t| t.elapsed() < Duration::from_millis(300)) };
                         ui.horizontal(|ui| {
-                            let (r, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                            let (r, _) = ui.allocate_exact_size(vec2(26.0 * o, 26.0 * o), Sense::hover());
+                            let c = r.center();
+                            let ya = 10.5 * o;
+                            ui.painter().circle_filled(c, ya + 4.5 * o, koyu);
                             if konusuyor {
-                                ui.painter().circle_stroke(r.center(), 11.5, Stroke::new(2.5f32, YESIL));
+                                ui.painter().circle_stroke(c, ya + 2.2 * o, Stroke::new(2.4 * o, YESIL));
                             }
-                            self.avatar_ciz(ui, r.center(), 10.0, &u.ad, u.avatar, konusuyor);
-                            ui.label(RichText::new(kisalt(&u.ad, 16)).size(14.0).strong().background_color(Color32::from_rgb(24, 25, 30)).color(if konusuyor { Color32::WHITE } else { Color32::from_gray(190) }));
+                            self.avatar_ciz(ui, c, ya, &u.ad, u.avatar, konusuyor);
+                            let renk = isim_rengi(u.renk).unwrap_or(Color32::WHITE);
+                            let renk = if konusuyor { renk } else { renk.gamma_multiply(0.88) };
+                            let ad = if u.no == 0 { format!("👑 {}", kisalt(&u.ad, 15)) } else { kisalt(&u.ad, 16) };
+                            golgeli_yazi(ui, &ad, 15.0 * o, renk);
                             if u.susturuldu || u.sus || u.sagir {
-                                ui.label(RichText::new(if u.sagir { "🎧" } else { "🎤" }).size(11.0).color(KIRMIZI));
+                                golgeli_yazi(ui, if u.sagir { "🎧" } else { "🎤" }, 11.0 * o, KIRMIZI);
                             }
                             if u.yayinda {
-                                ui.label(RichText::new("CANLI").size(9.0).color(Color32::WHITE).background_color(KIRMIZI));
+                                golgeli_yazi(ui, "CANLI", 10.0 * o, KIRMIZI);
                             }
                         });
                     }
                 });
             });
+        });
+    }
+
+    /// Kişi sayısının üzerine gelince: katılımcılar (sahip en üstte 👑), seste olanlar yeşil.
+    fn katilimci_listesi(&mut self, r: egui::Response, uyeler: &[ortak::Uye], benim_no: u16) {
+        let benim_kanal = self.ortak.kanal.load(Ordering::Relaxed);
+        let mut liste: Vec<ortak::Uye> = uyeler.to_vec();
+        liste.sort_by_key(|u| (u.no != 0, u.ad.to_lowercase()));
+        let afk = KANALLAR.len() as u8 - 1;
+        r.on_hover_ui(|ui| {
+            ui.set_min_width(220.0);
+            ui.label(RichText::new(format!("Katılımcılar ({})", liste.len())).strong());
+            ui.separator();
+            for u in &liste {
+                let kanal = if u.no == benim_no { benim_kanal } else { u.kanal };
+                let seste = kanal != afk && kanal != KANAL_YOK && !u.sagir;
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
+                    self.avatar_ciz(ui, r.center(), 12.0, &u.ad, u.avatar, false);
+                    ui.painter().circle_filled(r.right_bottom() - vec2(4.0, 4.0), 4.5, if seste { YESIL } else { Color32::from_gray(110) });
+                    ui.painter().circle_stroke(r.right_bottom() - vec2(4.0, 4.0), 4.5, Stroke::new(1.5f32, panel()));
+                    let ad = if u.no == 0 { format!("👑 {}", u.ad) } else { u.ad.clone() };
+                    let mut t = RichText::new(ad).strong();
+                    if let Some(c) = isim_rengi(u.renk) {
+                        t = t.color(c);
+                    }
+                    ui.label(t);
+                    ui.label(RichText::new(kanal_adi(kanal)).size(11.5).color(if seste { YESIL } else { soluk() }));
+                });
+            }
         });
     }
 
@@ -1881,6 +2109,22 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
         }
     }
 
+    /// Kurucu: kişiyi başka kanala taşıma menüsü.
+    fn tasi_menusu(&mut self, ui: &mut egui::Ui, no: u16, ad: &str, simdiki: u8) {
+        ui.label(RichText::new(format!("{ad} → taşı")).strong());
+        for (i, k) in KANALLAR.iter().enumerate() {
+            let i = i as u8;
+            if i != simdiki && ui.button(format!("🔊 {k}")).clicked() {
+                self.ortak.gonder(ortak::Komut::Tasi(no, i));
+                ui.close_menu();
+            }
+        }
+        if simdiki != KANAL_YOK && ui.button("📴 Sesten çıkar").clicked() {
+            self.ortak.gonder(ortak::Komut::Tasi(no, KANAL_YOK));
+            ui.close_menu();
+        }
+    }
+
     fn kanal_degistir(&mut self, kanal: u8) {
         self.ortak.kanal.store(kanal, Ordering::Relaxed);
         self.ortak.karistirici.lock().temizle();
@@ -1957,7 +2201,12 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
                         p.line_segment([c + vec2(-7.0, -7.0), c + vec2(7.0, 7.0)], Stroke::new(2.0f32, Color32::WHITE));
                     }
                 }
-                ui.label(RichText::new(kisalt(&u.ad, 16)).strong().size(15.0));
+                let ad = if u.no == 0 { format!("👑 {}", kisalt(&u.ad, 15)) } else { kisalt(&u.ad, 16) };
+                let mut t = RichText::new(ad).strong().size(15.0);
+                if let Some(r) = isim_rengi(u.renk) {
+                    t = t.color(r);
+                }
+                ui.label(t);
                 let mut alt = Vec::new();
                 if u.yayinda {
                     alt.push("🔴 CANLI".to_string());
@@ -2004,6 +2253,8 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
                             if ui.add(egui::Button::new(RichText::new("At / Yasakla").size(12.0).color(Color32::from_rgb(254, 202, 202))).fill(Color32::from_rgb(110, 34, 34)).corner_radius(6.0)).clicked() {
                                 self.atilacak = Some((u.no, u.ad.clone()));
                             }
+                            let (no, ad, k) = (u.no, u.ad.clone(), u.kanal);
+                            ui.menu_button(RichText::new("⇄ Taşı").size(12.0), |ui| self.tasi_menusu(ui, no, &ad, k));
                         });
                     }
                 } else {
@@ -2043,6 +2294,18 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
                     .min_size(vec2(170.0, 42.0));
                 if ui.add_sized([150.0, 42.0], mik).on_hover_text("Ctrl+M").clicked() || ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::M)) {
                     self.sus_degistir(Some(!sus), None);
+                }
+            }
+            for (ad, ipucu, gurultu) in [("〰", "Gürültü engelleme (klavye, fan, uğultu)", true), ("🔁", "Yankı engelleme (hoparlörden mikrofona dönen ses)", false)] {
+                let acik = if gurultu { self.ayar.gurultu } else { self.ayar.yanki };
+                let b = egui::Button::new(RichText::new(ad).size(17.0).color(if acik { Color32::WHITE } else { soluk() })).fill(if acik { vurgu() } else { kart2() }).corner_radius(10.0);
+                if ui.add_sized([42.0, 42.0], b).on_hover_text(format!("{ipucu}: {}", if acik { "açık" } else { "kapalı" })).clicked() {
+                    if gurultu {
+                        self.ayar.gurultu = !self.ayar.gurultu;
+                    } else {
+                        self.ayar.yanki = !self.ayar.yanki;
+                    }
+                    self.ayar.kaydet();
                 }
             }
             let kul = egui::Button::new(RichText::new(if sagir { "🎧 Ses kapalı" } else { "🎧 Ses açık" }).size(15.0).color(if sagir { Color32::WHITE } else { yazi() }))
@@ -2117,6 +2380,7 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
             let mut d = self.ortak.durum.lock();
             d.okunmamis = 0;
             let av: HashMap<u16, (String, u32)> = d.uyeler.iter().map(|u| (u.no, (u.ad.clone(), u.avatar))).collect();
+            self.sohbet_renkleri = d.uyeler.iter().filter_map(|u| isim_rengi(u.renk).map(|r| ((u.no, u.ad.clone()), r))).collect();
             (d.sohbet.iter().cloned().collect::<Vec<_>>(), d.benim_no, d.dosya_uyari.clone(), av)
         };
         ui.horizontal(|ui| {
@@ -2169,6 +2433,20 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
                     }
                     onceki_gun = m.tarih.clone();
                 }
+                if m.no == ortak::SISTEM_NO && !m.ad.is_empty() {
+                    // Katıldı / ayrıldı: isim kendi renginde
+                    let renk = self.sohbet_renkleri.iter().find(|((_, a), _)| *a == m.ad).map(|x| *x.1).unwrap_or_else(|| avatar_rengi(&m.ad).gamma_multiply(1.3));
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(30.0);
+                        let girdi = m.metin == "katıldı";
+                        ui.label(RichText::new(if girdi { "→" } else { "←" }).color(if girdi { YESIL } else { soluk() }));
+                        ui.label(RichText::new(&m.ad).strong().color(renk));
+                        ui.label(RichText::new(format!("{} · {}", if girdi { "sunucuya katıldı" } else { "ayrıldı" }, m.saat)).size(12.0).color(soluk()));
+                    });
+                    onceki = None;
+                    continue;
+                }
                 if m.no == ortak::SISTEM_NO {
                     ui.add_space(4.0);
                     ui.vertical_centered(|ui| {
@@ -2180,13 +2458,13 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
                 if onceki != Some(m.no) {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        let renk = avatar_rengi(&m.ad);
+                        let renk = self.sohbet_renkleri.get(&(m.no, m.ad.clone())).copied().unwrap_or_else(|| avatar_rengi(&m.ad).gamma_multiply(1.3));
                         let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
                         let deger = avatarlar_no.get(&m.no).filter(|(ad, _)| *ad == m.ad).map(|x| x.1).unwrap_or(0);
                         self.avatar_ciz(ui, r.center(), 11.0, &m.ad, deger, false);
                         let ad = if m.no == benim_no { format!("{} (sen)", m.ad) } else { m.ad.clone() };
                         let odada = m.no != benim_no && avatarlar_no.get(&m.no).is_some_and(|(a, _)| *a == m.ad);
-                        let r = ui.add(egui::Label::new(RichText::new(ad).strong().color(renk.gamma_multiply(1.3))).sense(Sense::click()));
+                        let r = ui.add(egui::Label::new(RichText::new(ad).strong().color(renk)).sense(Sense::click()));
                         if odada {
                             let zaten = self.ark.durum.lock().kayit.arkadaslar.iter().any(|a| a.ad == m.ad);
                             r.context_menu(|ui| {
@@ -2227,9 +2505,12 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
         });
         ui.add_space(4.0);
         // Ctrl+V: panodaki resim (PrtSc) ya da kopyalanmış dosyalar ek olarak eklenir.
-        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V)) || ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
+        // egui resim varken Ctrl+V'yi iletmediği için tuş doğrudan Windows'tan okunur (basıldığı an bir kez).
+        let ctrl_v = ui.input(|i| i.focused) && tepsi::ctrl_v_basili();
+        if ctrl_v && !self.ctrl_v_onceki {
             self.panodan_ekle();
         }
+        self.ctrl_v_onceki = ctrl_v;
         // Bekleyen ekler: Enter / Gönder'e basınca gider.
         let mut sil_ek = None;
         if !self.ekler.is_empty() || self.bekleyen_sesli.is_some() {
@@ -2483,6 +2764,10 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
         let mut acik = true;
         egui::Window::new("Profil").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).open(&mut acik).show(ctx, |ui| {
             ui.set_width(420.0);
+            if self.kirpici.is_some() {
+                self.kirpma_ekrani(ui);
+                return;
+            }
             ui.horizontal(|ui| {
                 let (r, cevap) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
                 let konusuyor = cevap.hovered() || self.ortak.konusuyor.load(Ordering::Relaxed);
@@ -2496,6 +2781,40 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
                     ui.label(RichText::new("Odadakiler seni bu adla görür. Ad değişikliği bir sonraki bağlanışta geçerli olur; resim hemen değişir.").size(12.0).color(soluk()));
                 });
             });
+            ui.add_space(6.0);
+            ui.label(RichText::new("İsim rengi").strong());
+            ui.horizontal(|ui| {
+                let mut yeni = None;
+                let (r, c) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                ui.painter().circle_stroke(r.center(), 10.0, Stroke::new(1.5f32, soluk()));
+                ui.painter().text(r.center(), Align2::CENTER_CENTER, "✖", FontId::proportional(11.0), soluk());
+                if self.ayar.isim_renk == 0 {
+                    ui.painter().circle_stroke(r.center(), 12.0, Stroke::new(2.0f32, vurgu()));
+                }
+                if c.on_hover_text("Varsayılan").clicked() {
+                    yeni = Some(0);
+                }
+                for rgb in ISIM_RENKLERI {
+                    let deger = 0x0100_0000 | (rgb[0] as u32) << 16 | (rgb[1] as u32) << 8 | rgb[2] as u32;
+                    let (r, c) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                    ui.painter().circle_filled(r.center(), 10.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                    if self.ayar.isim_renk == deger {
+                        ui.painter().circle_stroke(r.center(), 12.0, Stroke::new(2.0f32, yazi()));
+                    }
+                    if c.clicked() {
+                        yeni = Some(deger);
+                    }
+                }
+                if let Some(d) = yeni {
+                    self.ayar.isim_renk = d;
+                    self.ayar.kaydet();
+                    self.ortak.renk.store(d, Ordering::Relaxed);
+                    { let a = self.ortak.ayar.lock().clone(); self.ortak.gonder(ortak::Komut::Durum { sus: a.sus, sagir: a.sagir }); }
+                }
+            });
+            let onizleme = RichText::new(if self.ayar.ad.trim().is_empty() { "kullaniciadi" } else { self.ayar.ad.trim() }).strong().size(15.0);
+            ui.label(match isim_rengi(self.ayar.isim_renk) { Some(c) => onizleme.color(c), None => onizleme });
+            ui.label(RichText::new("Sohbette, kişi listesinde ve oyun içi kenar listesinde adın bu renkte görünür.").size(12.0).color(soluk()));
             ui.add_space(6.0);
             ui.label(RichText::new("Profil resmi").strong());
             ui.label(RichText::new("GIF seçersen yalnızca konuşurken oynar. Fareyi üstteki resmin üzerine getirip deneyebilirsin.").size(12.0).color(soluk()));
@@ -2517,14 +2836,13 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
                 }
             });
             ui.horizontal(|ui| {
-                if ui.button("🖼 Kendi resmim / GIF'im…").on_hover_text("PNG, JPG, WEBP ya da GIF. Kare olarak kırpılır ve küçültülür.").clicked() {
+                if ui.button("🖼 Kendi resmim / GIF'im…").on_hover_text("PNG, JPG, WEBP ya da GIF. Sonra hangi kısmın görüneceğini seçersin.").clicked() {
                     if let Some(yol) = rfd::FileDialog::new().set_title("Profil resmi").add_filter("Resim ya da GIF", &["png", "jpg", "jpeg", "gif", "webp"]).pick_file() {
-                        match avatar::hazirla(&yol) {
-                            Ok(b) => {
-                                let _ = std::fs::create_dir_all(avatar::dosya_yolu().parent().unwrap());
-                                let _ = std::fs::write(avatar::dosya_yolu(), &b);
+                        match avatar::onizleme(&yol) {
+                            Ok((img, w, h)) => {
+                                let doku = ui.ctx().load_texture("kirp_onizleme", egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw()), egui::TextureOptions::LINEAR);
+                                self.kirpici = Some(Kirpici { yol, doku, w, h, kx: 0.5, ky: 0.5, olcek: 1.0 });
                                 self.avatar_hata = None;
-                                self.avatar_ayarla(avatar::ozet(&b), Some(b));
                             }
                             Err(e) => self.avatar_hata = Some(e),
                         }
@@ -2552,6 +2870,93 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
         }
     }
 
+    /// Seçilen resmin hangi kısmının profil resmi olacağını seçme: sürükle, yakınlaştır, ortala.
+    fn kirpma_ekrani(&mut self, ui: &mut egui::Ui) {
+        let Some(k) = self.kirpici.as_mut() else { return };
+        ui.label(RichText::new("Profil resminin görünecek kısmını seç").strong());
+        ui.label(RichText::new("Çerçeveyi sürükleyerek kaydır, tekerlekle ya da kaydırıcıyla yakınlaştır.").size(12.0).color(soluk()));
+        let (w, h) = (k.w as f32, k.h as f32);
+        let olcu = (400.0 / w).min(300.0 / h);
+        let alan = vec2(w * olcu, h * olcu);
+        let mut uygula = false;
+        let mut vazgec = false;
+        ui.horizontal(|ui| {
+            let (r, cevap) = ui.allocate_exact_size(alan, Sense::click_and_drag());
+            egui::Image::new(&k.doku).paint_at(ui, r);
+            let kenar = k.olcek * w.min(h);
+            if cevap.dragged() {
+                let d = cevap.drag_delta();
+                k.kx += d.x / (w * olcu);
+                k.ky += d.y / (h * olcu);
+            }
+            if cevap.hovered() {
+                let tekerlek = ui.input(|i| i.raw_scroll_delta.y);
+                if tekerlek != 0.0 {
+                    k.olcek = (k.olcek * if tekerlek > 0.0 { 0.92 } else { 1.087 }).clamp(0.15, 1.0);
+                }
+            }
+            // çerçeve resmin dışına taşmasın
+            let yarim = kenar / 2.0;
+            k.kx = k.kx.clamp(yarim / w, 1.0 - yarim / w);
+            k.ky = k.ky.clamp(yarim / h, 1.0 - yarim / h);
+            let merkez = r.min + vec2(k.kx * alan.x, k.ky * alan.y);
+            let kare = egui::Rect::from_center_size(merkez, vec2(kenar * olcu, kenar * olcu));
+            let p = ui.painter();
+            let gol = Color32::from_black_alpha(150);
+            p.rect_filled(egui::Rect::from_min_max(r.min, egui::pos2(r.max.x, kare.min.y)), 0.0, gol);
+            p.rect_filled(egui::Rect::from_min_max(egui::pos2(r.min.x, kare.max.y), r.max), 0.0, gol);
+            p.rect_filled(egui::Rect::from_min_max(egui::pos2(r.min.x, kare.min.y), egui::pos2(kare.min.x, kare.max.y)), 0.0, gol);
+            p.rect_filled(egui::Rect::from_min_max(egui::pos2(kare.max.x, kare.min.y), egui::pos2(r.max.x, kare.max.y)), 0.0, gol);
+            p.circle_stroke(kare.center(), kare.width() / 2.0, Stroke::new(2.0f32, Color32::WHITE));
+            p.rect_stroke(kare, 0.0, Stroke::new(1.0f32, Color32::from_white_alpha(120)), egui::StrokeKind::Inside);
+            // küçük önizleme
+            ui.vertical(|ui| {
+                let uv = egui::Rect::from_min_max(egui::pos2(k.kx - yarim / w, k.ky - yarim / h), egui::pos2(k.kx + yarim / w, k.ky + yarim / h));
+                let (pr, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
+                egui::Image::new(&k.doku).uv(uv).corner_radius(36.0).paint_at(ui, pr);
+                let (pr2, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                egui::Image::new(&k.doku).uv(uv).corner_radius(16.0).paint_at(ui, pr2);
+            });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Yakınlaştır");
+            let mut yakin = 1.0 / k.olcek;
+            if ui.add(egui::Slider::new(&mut yakin, 1.0..=6.0).show_value(false)).changed() {
+                k.olcek = (1.0 / yakin).clamp(0.15, 1.0);
+            }
+            if ui.button("⊙ Ortala").clicked() {
+                k.kx = 0.5;
+                k.ky = 0.5;
+                k.olcek = 1.0;
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.add_sized([120.0, 30.0], egui::Button::new(RichText::new("✔ Uygula").color(Color32::WHITE)).fill(vurgu())).clicked() {
+                uygula = true;
+            }
+            if ui.add_sized([100.0, 30.0], egui::Button::new("Vazgeç")).clicked() {
+                vazgec = true;
+            }
+        });
+        if vazgec {
+            self.kirpici = None;
+        } else if uygula {
+            let k = self.kirpici.take().unwrap();
+            let kenar = (k.olcek * k.w.min(k.h) as f32).round().max(1.0);
+            let x = (k.kx * k.w as f32 - kenar / 2.0).max(0.0) as u32;
+            let y = (k.ky * k.h as f32 - kenar / 2.0).max(0.0) as u32;
+            match avatar::hazirla(&k.yol, Some((x, y, kenar as u32))) {
+                Ok(b) => {
+                    let _ = std::fs::create_dir_all(avatar::dosya_yolu().parent().unwrap());
+                    let _ = std::fs::write(avatar::dosya_yolu(), &b);
+                    self.avatar_hata = None;
+                    self.avatar_ayarla(avatar::ozet(&b), Some(b));
+                }
+                Err(e) => self.avatar_hata = Some(e),
+            }
+        }
+    }
+
     fn avatar_ayarla(&mut self, deger: u32, bayt: Option<Vec<u8>>) {
         self.ayar.avatar = deger;
         self.ayar.kaydet();
@@ -2574,8 +2979,15 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
             ui.set_width(340.0);
             match (&rol, sunucu) {
                 (Some(Rol::Sunucu), Some(mut s)) => {
-                    ui.label(RichText::new(format!("🗂 {}", s.ad)).strong());
                     let mut degisti = false;
+                    ui.horizontal(|ui| {
+                        ui.label("🗂 Sunucu adı");
+                        let r = ui.add(egui::TextEdit::singleline(&mut s.ad).char_limit(32).desired_width(200.0).background_color(giris_zemin()));
+                        if r.changed() {
+                            degisti = true;
+                        }
+                    });
+                    ui.label(RichText::new("Odadakiler ve oyun içi kenar listesi bu adı görür. Boş bırakırsan \"<adın> sunucusu\" yazar.").size(11.5).color(soluk()));
                     if ui.checkbox(&mut s.kaydet, "💾 Sohbeti kaydet").on_hover_text("Mesajlar yalnızca senin bilgisayarına, bu sunucuya özel anahtarla şifreli yazılır. IP adresi yok.").changed() {
                         degisti = true;
                         *self.ortak.gecmis.lock() = if s.kaydet { Some(gecmis::Gecmis::ac_yol(s.gecmis_yolu(), Arc::new(s.gecmis_anahtari())).0) } else { None };
@@ -2587,6 +2999,7 @@ Bu program bugün {} gönderim yaptı. Odaya bağlandıktan sonra ses ve sohbet 
                         if let Some(k) = self.sunucular.bul(&s.id) {
                             k.kaydet = s.kaydet;
                             k.paylas = s.paylas;
+                            k.ad = s.ad.clone();
                         }
                         self.sunucular.kaydet();
                         *self.ortak.sunucu.lock() = Some(s.clone());
@@ -2883,6 +3296,11 @@ Yasakla: kimliği ve IP adresi bu odanın kara listesine girer, geri giremez.").
                         });
                     });
                     ui.horizontal(|ui| {
+                        ui.label("Kenar listesi boyutu");
+                        ui.add(egui::Slider::new(&mut self.ayar.kenar_olcek, 0.6..=2.5).custom_formatter(|v, _| format!("%{:.0}", v * 100.0)));
+                    });
+                    ui.checkbox(&mut self.ayar.sese_katil, "Odaya girince sese otomatik katıl").on_hover_text("Kapalıysa odaya girdiğinde hiçbir ses kanalında olmazsın; istediğin kanala tıklayıp katılırsın.");
+                    ui.horizontal(|ui| {
                         ui.label("Vurgu rengi");
                         for (ad, c) in RENKLER {
                             let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
@@ -2927,7 +3345,7 @@ Yasakla: kimliği ve IP adresi bu odanın kara listesine girer, geri giremez.").
                 }
             }
             ui.separator();
-            ui.label(RichText::new(format!("SoundCarrier 1.1 · Opus {} kbps · ChaCha20-Poly1305 şifreleme", self.ayar.bit_hizi)).size(12.0).color(soluk()));
+            ui.label(RichText::new(format!("SoundCarrier 1.2 · Opus {} kbps · ChaCha20-Poly1305 şifreleme", self.ayar.bit_hizi)).size(12.0).color(soluk()));
         });
         if yeniden {
             self.ayar.kaydet();
@@ -2992,6 +3410,7 @@ impl eframe::App for Uygulama {
         self.kenar_listesi(ctx);
         self.indirilenler_penceresi(ctx);
         self.katilimi_kaydet();
+        self.devam_kaydet();
         // Odada gelen arkadaşlık davetleri
         let davetler = std::mem::take(&mut self.ortak.durum.lock().oda_davetleri);
         for (kod, ad) in davetler {
@@ -3028,6 +3447,7 @@ impl eframe::App for Uygulama {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         tepsi::kaldir();
+        self.ayar.devam = None; // bilerek kapattı: bir dahaki açılışta odaya kendiliğinden girmesin
         self.ayar.kaydet();
         if let Some(o) = self.oturum.take() {
             o.kapat();
@@ -3051,4 +3471,16 @@ fn main() -> eframe::Result<()> {
 
 fn pp_dosyasi(deger: u32) -> std::path::PathBuf {
     std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(|| ".".into()).join("SoundCarrier").join("pp").join(format!("{deger:08x}.bin"))
+}
+
+struct Kirpici {
+    yol: std::path::PathBuf,
+    doku: egui::TextureHandle,
+    w: u32,
+    h: u32,
+    /// Çerçeve merkezi (0..1, resmin genişlik/yüksekliğine göre)
+    kx: f32,
+    ky: f32,
+    /// Çerçeve kenarı / resmin kısa kenarı
+    olcek: f32,
 }
